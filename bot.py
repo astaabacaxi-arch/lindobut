@@ -22,6 +22,7 @@ intents = discord.Intents.default()
 intents.guilds = True
 intents.guild_messages = True
 intents.voice_states = True
+intents.message_content = True  # necessário pra ler mensagens (filtro de links)
 
 bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
