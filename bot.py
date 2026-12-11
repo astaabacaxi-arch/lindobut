@@ -597,12 +597,19 @@ class PainelRow2(ui.ActionRow):
         try:
             await interaction.response.send_modal(PerfilModal(interaction.user.id))
         except Exception as e:
-            print(f"[perfil] erro ao abrir modal: {e}", flush=True)
+            print(f"[perfil] erro ao abrir modal: {e!r}", flush=True)
             try:
                 if not interaction.response.is_done():
                     await _replace_ephemeral(interaction, "não consegui abrir o perfil agora. tenta de novo.", delete_after=8)
             except Exception:
                 pass
+            # diagnóstico temporário: manda o erro real pro canal do painel
+            try:
+                ch = bot.get_channel(1580313692598178022) or await bot.fetch_channel(1580313692598178022)
+                if ch is not None:
+                    await ch.send(f"[diag perfil] {type(e).__name__}: {e!r}")
+            except Exception as ex:
+                print(f"[diag] falhou enviar erro: {ex!r}", flush=True)
 
     @ui.button(
         label="🚪 sair das filas",
