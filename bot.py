@@ -914,20 +914,13 @@ async def criar_match(
     timer_min = max(1, duracao // 60)
     n1_line, n1_det = perfil_bonito(p1)
     n2_line, n2_det = perfil_bonito(p2)
-    embed = discord.Embed(
-        title="💞 vocês deram match!",
-        description=(
-            f"Vocês têm **{timer_min} {'minuto' if timer_min == 1 else 'minutos'}** "
-            f"para {'conversar' if tipo == 'texto' else 'conversar no call'}."
-        ),
-        color=config.ACCENT_COLOR,
+    linha = f"{u1.mention} {u2.mention} Vocês deram match 💗"
+    tempo = (
+        f"Vocês têm **{timer_min} {'minuto' if timer_min == 1 else 'minutos'}** "
+        f"para {'conversar' if tipo == 'texto' else 'conversar no call'}."
     )
-    embed.add_field(name=n1_line, value=n1_det, inline=False)
-    embed.add_field(name=n2_line, value=n2_det, inline=False)
     await canal_texto.send(
-        content=f"{u1.mention} ᰔ {u2.mention}",
-        embed=embed,
-        view=EncerrarView(),
+        view=MatchView(linha, f"{n1_line} • {n1_det}", f"{n2_line} • {n2_det}", tempo)
     )
     asyncio.create_task(timer_match(canal_texto))
 
@@ -968,18 +961,10 @@ async def timer_match(canal_texto: discord.TextChannel):
 
         # fase 2: aviso de ~1 minuto com botão de continuar
         info["confirmacoes"] = set()
-        aviso = discord.Embed(
-            title="Falta 1 minuto!",
-            description=(
-                "A conversa vai acabar em **1 minuto**.\n"
-                "Cliquem em **continuar conversando** para estender."
-            ),
-            color=config.ACCENT_COLOR,
-        )
         aviso_msg = None
         try:
             aviso_msg = await canal_texto.send(
-                content=_mencoes(), embed=aviso, view=ContinuarView()
+                content=_mencoes(), view=AvisoView()
             )
         except Exception as e:
             print(f"[timer] erro ao enviar aviso: {e}", flush=True)
@@ -998,12 +983,7 @@ async def timer_match(canal_texto: discord.TextChannel):
                 pass
         try:
             await canal_texto.send(
-                content=_mencoes(),
-                embed=discord.Embed(
-                    title="Conversa estendida!",
-                    description="Os dois confirmaram. O tempo recomeçou.",
-                    color=config.ACCENT_COLOR,
-                ),
+                f"{_mencoes()}\n✅ Conversa estendida! Os dois confirmaram. O tempo recomeçou."
             )
         except Exception:
             pass
@@ -1157,17 +1137,67 @@ async def restaurar_matches(guild: discord.Guild):
                 pass
 
 
-# ---------- Match: embed normal e botões tradicionais ----------
-class ContinuarView(ui.View):
+# ---------- Match: Components V2 (container + botões dentro) ----------
+class EncerrarMatchButton(ui.Button):
     def __init__(self):
-        super().__init__(timeout=None)
+        super().__init__(
+            label="encerrar",
+            custom_id="btn_encerrar",
+            style=discord.ButtonStyle.danger,
+        )
 
-    @ui.button(label="continuar conversando", custom_id="btn_continuar", style=discord.ButtonStyle.success)
-    async def continuar(self, interaction: discord.Interaction, button: ui.Button):
+    async def callback(self, interaction: discord.Interaction):
+        if _debounce(interaction.user.id, "encerrar", window=3.0):
+            await _silent_ack(interaction)
+            return
+        ch = interaction.channel
+        info = matches_ativos.get(getattr(ch, "id", None))
+        if info and (time.time() - info.get("started_at", 0)) < 30:
+            await _replace_ephemeral(
+                interaction,
+                "você só pode encerrar a conversa depois de 30 segundos.",
+                delete_after=8,
+            )
+            return
+        await _replace_ephemeral(interaction, "encerrando...", delete_after=5)
+        await encerrar_match(interaction.channel, motivo="encerrada por alguém do match")
+
+
+class MatchView(ui.LayoutView):
+    def __init__(self, linha: str, p1: str, p2: str, tempo: str):
+        super().__init__(timeout=None)
+        c = ui.Container(accent_color=config.ACCENT_COLOR)
+        c.add_item(ui.TextDisplay(linha))
+        c.add_item(ui.TextDisplay(p1))
+        c.add_item(ui.TextDisplay(p2))
+        c.add_item(ui.TextDisplay(tempo))
+        row = ui.ActionRow()
+        row.add_item(EncerrarMatchButton())
+        c.add_item(row)
+        self.add_item(c)
+
+
+class ContinuarButton(ui.Button):
+    def __init__(self):
+        super().__init__(
+            label="continuar",
+            custom_id="btn_continuar",
+            style=discord.ButtonStyle.success,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
         ch = interaction.channel
         info = matches_ativos.get(getattr(ch, "id", None)) if ch else None
         if not info or interaction.user.id not in (info.get("u1"), info.get("u2")):
             await _silent_ack(interaction)
+            return
+        # já confirmou: só acena (check verde), não repete a mensagem
+        if interaction.user.id in info["confirmacoes"]:
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.defer()
+            except Exception:
+                pass
             return
         info["confirmacoes"].add(interaction.user.id)
         try:
@@ -1193,34 +1223,25 @@ class ContinuarView(ui.View):
                 pass
 
 
-class EncerrarView(ui.View):
+class AvisoView(ui.LayoutView):
     def __init__(self):
         super().__init__(timeout=None)
-
-    @ui.button(label="encerrar conversa", custom_id="btn_encerrar", style=discord.ButtonStyle.danger)
-    async def encerrar(self, interaction: discord.Interaction, button: ui.Button):
-        if _debounce(interaction.user.id, "encerrar", window=3.0):
-            await _silent_ack(interaction)
-            return
-        ch = interaction.channel
-        info = matches_ativos.get(getattr(ch, "id", None))
-        if info and (time.time() - info.get("started_at", 0)) < 30:
-            await _replace_ephemeral(
-                interaction,
-                "você só pode encerrar a conversa depois de 30 segundos.",
-                delete_after=8,
-            )
-            return
-        await _replace_ephemeral(interaction, "encerrando...", delete_after=5)
-        await encerrar_match(interaction.channel, motivo="encerrada por alguém do match")
+        c = ui.Container(accent_color=config.ACCENT_COLOR)
+        c.add_item(ui.TextDisplay(
+            "A conversa vai acabar em **1 minuto**.\nCliquem em **continuar** para estender."
+        ))
+        row = ui.ActionRow()
+        row.add_item(ContinuarButton())
+        c.add_item(row)
+        self.add_item(c)
 
 
 @bot.event
 async def on_ready():
     print(f"🔥 {bot.user} online! Servidores: {len(bot.guilds)}", flush=True)
     bot.add_view(PainelView())
-    bot.add_view(EncerrarView())
-    bot.add_view(ContinuarView())
+    bot.add_view(MatchView("", "", "", ""))
+    bot.add_view(AvisoView())
     try:
         # Sincroniza a árvore vazia para remover o antigo slash /setup.
         await tree.sync()
