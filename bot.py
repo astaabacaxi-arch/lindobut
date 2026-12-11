@@ -503,7 +503,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
 
         # 4) idade mínima
         self.idade_min = ui.Select(
-            placeholder="toque pra selecionar idade mínima de quem você procura",
+            placeholder="toque pra selecionar",
             options=_age_select_options(p.get("idade_min"), min_age=14, max_age=30),
             min_values=1,
             max_values=1,
@@ -513,7 +513,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
 
         # 5) idade máxima
         self.idade_max = ui.Select(
-            placeholder="toque pra selecionar idade máxima de quem você procura",
+            placeholder="toque pra selecionar",
             options=_age_select_options(p.get("idade_max"), min_age=14, max_age=30),
             min_values=1,
             max_values=1,
