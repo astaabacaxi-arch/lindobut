@@ -461,20 +461,20 @@ class PerfilModal(ui.Modal, title="seu perfil"):
         super().__init__()
         p = db.get_profile(user_id) or {}
 
-        # 1) gênero
+        # 1) gênero — Label (em cima) = nome curto; placeholder (dentro) = dica de toque.
         genero_atual = _normaliza_genero(p.get("genero"))
         genero_opts = [
             discord.SelectOption(label=g, value=g, default=(genero_atual == g))
             for g in GENEROS
         ]
         self.genero = ui.Select(
-            placeholder="toque pra selecionar",
+            placeholder="toque pra selecionar seu gênero",
             options=genero_opts,
             min_values=1,
             max_values=1,
             required=True,
         )
-        self.add_item(ui.Label(text="toque pra selecionar seu gênero", component=self.genero))
+        self.add_item(ui.Label(text="seu gênero", component=self.genero))
 
         # 2) quem procura: pode marcar vários gêneros, mas pelo menos um é obrigatório.
         procurando_atual = _normaliza_procurando_lista(p.get("procurando"))
@@ -483,27 +483,27 @@ class PerfilModal(ui.Modal, title="seu perfil"):
             for g in GENEROS
         ]
         self.procurando = ui.Select(
-            placeholder="toque pra selecionar o gênero que procura",
+            placeholder="toque pra selecionar o gênero que você procura",
             options=procurando_opts,
             min_values=1,
             max_values=len(GENEROS),
             required=True,
         )
-        self.add_item(ui.Label(text="toque pra selecionar o gênero que procura", component=self.procurando))
+        self.add_item(ui.Label(text="quem você procura", component=self.procurando))
 
         # 3) sua idade
         self.idade = ui.Select(
-            placeholder="toque pra selecionar",
+            placeholder="toque pra selecionar sua idade",
             options=_age_select_options(p.get("idade"), min_age=14, max_age=30),
             min_values=1,
             max_values=1,
             required=True,
         )
-        self.add_item(ui.Label(text="toque pra selecionar sua idade", component=self.idade))
+        self.add_item(ui.Label(text="sua idade", component=self.idade))
 
         # 4) idade mínima
         self.idade_min = ui.Select(
-            placeholder="toque pra selecionar",
+            placeholder="toque pra selecionar idade mínima de quem você procura",
             options=_age_select_options(p.get("idade_min"), min_age=14, max_age=30),
             min_values=1,
             max_values=1,
@@ -513,7 +513,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
 
         # 5) idade máxima
         self.idade_max = ui.Select(
-            placeholder="toque pra selecionar",
+            placeholder="toque pra selecionar idade máxima de quem você procura",
             options=_age_select_options(p.get("idade_max"), min_age=14, max_age=30),
             min_values=1,
             max_values=1,
