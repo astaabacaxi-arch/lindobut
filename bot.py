@@ -1214,8 +1214,9 @@ class MatchView(ui.LayoutView):
         c = ui.Container(accent_color=config.ACCENT_COLOR)
         if com_banner:
             c.add_item(ui.MediaGallery(MediaGalleryItem("attachment://banner.png")))
-        c.add_item(ui.TextDisplay(f"## A conversa dura {duracao}"))
         c.add_item(ui.TextDisplay(f"- {p1}\n- {p2}"))
+        if duracao:
+            c.add_item(ui.TextDisplay(f"*a conversa acaba em {duracao}*"))
         c.add_item(ui.Separator())
         c.add_item(EncerrarRow())
         self.add_item(c)
