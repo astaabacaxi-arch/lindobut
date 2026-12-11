@@ -477,9 +477,6 @@ class PainelRow2(ui.ActionRow):
         style=discord.ButtonStyle.danger,
     )
     async def sair_btn(self, interaction: discord.Interaction, button: ui.Button):
-        if _debounce(interaction.user.id, "sair"):
-            await _silent_ack(interaction)
-            return
         async with fila_lock:
             estava_texto = interaction.user.id in fila_texto
             estava_call = interaction.user.id in fila_call
