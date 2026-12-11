@@ -963,9 +963,7 @@ async def timer_match(canal_texto: discord.TextChannel):
         info["confirmacoes"] = set()
         aviso_msg = None
         try:
-            aviso_msg = await canal_texto.send(
-                content=_mencoes(), view=AvisoView()
-            )
+            aviso_msg = await canal_texto.send(view=AvisoView(_mencoes()))
         except Exception as e:
             print(f"[timer] erro ao enviar aviso: {e}", flush=True)
 
@@ -1224,12 +1222,12 @@ class ContinuarButton(ui.Button):
 
 
 class AvisoView(ui.LayoutView):
-    def __init__(self):
+    def __init__(self, mencoes: str = ""):
         super().__init__(timeout=None)
         c = ui.Container(accent_color=config.ACCENT_COLOR)
-        c.add_item(ui.TextDisplay(
-            "A conversa vai acabar em **1 minuto**.\nCliquem em **continuar** para estender."
-        ))
+        texto = f"{mencoes}\n" if mencoes else ""
+        texto += "A conversa vai acabar em **1 minuto**.\nCliquem em **continuar** para estender."
+        c.add_item(ui.TextDisplay(texto))
         row = ui.ActionRow()
         row.add_item(ContinuarButton())
         c.add_item(row)
