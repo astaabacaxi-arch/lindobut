@@ -350,7 +350,7 @@ def perfil_bonito(p: dict) -> tuple[str, str]:
     nome = (p.get("nome") or "").strip() or "usuário"
     idade = p.get("idade", "?")
     genero = _normaliza_genero(p.get("genero")) or "-"
-    return f"{genero_emoji(genero)} {nome}", f"{idade} anos • {genero}"
+    return f"{genero_emoji(genero)} **{nome}**", f"{idade} anos • {genero}"
 
 
 def _faixa_label(idade_min, idade_max) -> str:
@@ -915,13 +915,18 @@ async def criar_match(
     n1_line, n1_det = perfil_bonito(p1)
     n2_line, n2_det = perfil_bonito(p2)
     linha = f"{u1.mention} {u2.mention} Vocês deram match 💗"
-    tempo = (
-        f"Vocês têm **{timer_min} {'minuto' if timer_min == 1 else 'minutos'}** "
-        f"para {'conversar' if tipo == 'texto' else 'conversar no call'}."
+    embed = discord.Embed(
+        description=(
+            f"{n1_line} • {n1_det}\n"
+            f"{n2_line} • {n2_det}"
+        ),
+        color=config.ACCENT_COLOR,
     )
-    await canal_texto.send(
-        view=MatchView(linha, f"{n1_line} • {n1_det}", f"{n2_line} • {n2_det}", tempo)
+    embed.set_footer(
+        text=f"Vocês têm {timer_min} {'minuto' if timer_min == 1 else 'minutos'} "
+             f"para {'conversar' if tipo == 'texto' else 'conversar no call'}."
     )
+    await canal_texto.send(content=linha, embed=embed, view=EncerrarView())
     asyncio.create_task(timer_match(canal_texto))
 
 
@@ -961,9 +966,18 @@ async def timer_match(canal_texto: discord.TextChannel):
 
         # fase 2: aviso de ~1 minuto com botão de continuar
         info["confirmacoes"] = set()
+        aviso = discord.Embed(
+            description=(
+                "A conversa vai acabar em **1 minuto**.\n"
+                "Cliquem em **continuar** para estender."
+            ),
+            color=config.ACCENT_COLOR,
+        )
         aviso_msg = None
         try:
-            aviso_msg = await canal_texto.send(view=AvisoView(_mencoes()))
+            aviso_msg = await canal_texto.send(
+                content=_mencoes(), embed=aviso, view=ContinuarView()
+            )
         except Exception as e:
             print(f"[timer] erro ao enviar aviso: {e}", flush=True)
 
@@ -1135,16 +1149,13 @@ async def restaurar_matches(guild: discord.Guild):
                 pass
 
 
-# ---------- Match: Components V2 (container + botões dentro) ----------
-class EncerrarMatchButton(ui.Button):
+# ---------- Match: mensagem classica (content fora + embed + botao) ----------
+class EncerrarView(ui.View):
     def __init__(self):
-        super().__init__(
-            label="encerrar",
-            custom_id="btn_encerrar",
-            style=discord.ButtonStyle.danger,
-        )
+        super().__init__(timeout=None)
 
-    async def callback(self, interaction: discord.Interaction):
+    @ui.button(label="encerrar", custom_id="btn_encerrar", style=discord.ButtonStyle.danger)
+    async def encerrar(self, interaction: discord.Interaction, button: ui.Button):
         if _debounce(interaction.user.id, "encerrar", window=3.0):
             await _silent_ack(interaction)
             return
@@ -1161,29 +1172,12 @@ class EncerrarMatchButton(ui.Button):
         await encerrar_match(interaction.channel, motivo="encerrada por alguém do match")
 
 
-class MatchView(ui.LayoutView):
-    def __init__(self, linha: str, p1: str, p2: str, tempo: str):
-        super().__init__(timeout=None)
-        c = ui.Container(accent_color=config.ACCENT_COLOR)
-        c.add_item(ui.TextDisplay(linha))
-        c.add_item(ui.TextDisplay(p1))
-        c.add_item(ui.TextDisplay(p2))
-        c.add_item(ui.TextDisplay(tempo))
-        row = ui.ActionRow()
-        row.add_item(EncerrarMatchButton())
-        c.add_item(row)
-        self.add_item(c)
-
-
-class ContinuarButton(ui.Button):
+class ContinuarView(ui.View):
     def __init__(self):
-        super().__init__(
-            label="continuar",
-            custom_id="btn_continuar",
-            style=discord.ButtonStyle.success,
-        )
+        super().__init__(timeout=None)
 
-    async def callback(self, interaction: discord.Interaction):
+    @ui.button(label="continuar", custom_id="btn_continuar", style=discord.ButtonStyle.success)
+    async def continuar(self, interaction: discord.Interaction, button: ui.Button):
         ch = interaction.channel
         info = matches_ativos.get(getattr(ch, "id", None)) if ch else None
         if not info or interaction.user.id not in (info.get("u1"), info.get("u2")):
@@ -1221,25 +1215,12 @@ class ContinuarButton(ui.Button):
                 pass
 
 
-class AvisoView(ui.LayoutView):
-    def __init__(self, mencoes: str = ""):
-        super().__init__(timeout=None)
-        c = ui.Container(accent_color=config.ACCENT_COLOR)
-        texto = f"{mencoes}\n" if mencoes else ""
-        texto += "A conversa vai acabar em **1 minuto**.\nCliquem em **continuar** para estender."
-        c.add_item(ui.TextDisplay(texto))
-        row = ui.ActionRow()
-        row.add_item(ContinuarButton())
-        c.add_item(row)
-        self.add_item(c)
-
-
 @bot.event
 async def on_ready():
     print(f"🔥 {bot.user} online! Servidores: {len(bot.guilds)}", flush=True)
     bot.add_view(PainelView())
-    bot.add_view(MatchView("", "", "", ""))
-    bot.add_view(AvisoView())
+    bot.add_view(EncerrarView())
+    bot.add_view(ContinuarView())
     try:
         # Sincroniza a árvore vazia para remover o antigo slash /setup.
         await tree.sync()
