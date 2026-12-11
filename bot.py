@@ -746,8 +746,6 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
                 continue
             if not compativel(p, outro_p):
                 continue
-            if db.has_matched(uid, outro_id):
-                continue
 
             # MATCH encontrado: resolve o membro e reserva.
             outro = interaction.guild.get_member(outro_id) if interaction.guild else None
@@ -915,18 +913,17 @@ async def criar_match(
     asyncio.create_task(_persist_now())
 
     timer_min = max(1, duracao // 60)
-    n1_line, n1_det = perfil_bonito(p1)
-    n2_line, n2_det = perfil_bonito(p2)
-    linha = f"{u1.mention} {u2.mention} Vocês deram match 💗"
+    _, n1_det = perfil_bonito(p1)
+    _, n2_det = perfil_bonito(p2)
+    emoji1 = genero_emoji(_normaliza_genero(p1.get("genero")) or "-")
+    emoji2 = genero_emoji(_normaliza_genero(p2.get("genero")) or "-")
     duracao_txt = "1 hora" if tipo == "call" else f"{timer_min} minutos"
-    # 1) ping fora do embed (mensagem simples)
-    await canal_texto.send(linha)
-    # 2) card Components V2 (banner + heading + perfis + botao)
+    # card Components V2: menções DENTRO do card (nos nomes), sem ping separado
     com_banner = os.path.exists(BANNER)
     await canal_texto.send(
         view=MatchView(
-            f"{n1_line} • {n1_det}",
-            f"{n2_line} • {n2_det}",
+            f"{emoji1} <@{u1.id}> • {n1_det}",
+            f"{emoji2} <@{u2.id}> • {n2_det}",
             duracao_txt,
             com_banner=com_banner,
         ),
