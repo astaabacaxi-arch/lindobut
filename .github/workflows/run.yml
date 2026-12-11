@@ -14,7 +14,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 360
     env:
       DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
       GUILD_ID: ${{ secrets.GUILD_ID }}
@@ -25,21 +25,18 @@ jobs:
           set -u
           REPO_URL="https://github.com/${{ github.repository }}.git"
           START=$(date +%s)
-          EDGE=$(( 6*3600 - 120 ))   # re-dispatch ~2 min antes do limite de 6h
+          EDGE=$(( 354 * 60 ))   # re-dispatch aos 354 min, antes do cap de 6h
           while true; do
             echo "== clonando $REPO_URL =="
             rm -rf work
             git clone --depth 1 "$REPO_URL" work
             cd work
             python -m pip install -q -r requirements.txt
-            echo "== rodando bot =="
-            python bot.py
-            RC=$?
+            echo "== rodando bot (timeout 355m) =="
+            timeout -k 10 355m python bot.py; RC=$?
             echo "== bot saiu (rc=$RC); aguardando 5s =="
             cd ..
-            sleep 5
-            NOW=$(date +%s)
-            ELAPSED=$(( NOW - START ))
+            ELAPSED=$(( $(date +%s) - START ))
             if [ "$ELAPSED" -ge "$EDGE" ]; then
               echo "== borda de 6h: re-dispatch UMA vez =="
               curl -s -X POST \
@@ -50,4 +47,5 @@ jobs:
                 -d '{"ref":"main"}'
               exit 0
             fi
+            sleep 5
           done
