@@ -969,13 +969,13 @@ async def timer_match(canal_texto: discord.TextChannel):
         if matches_ativos.get(canal_texto.id) != info:
             return
 
-        # fase 2: aviso de ~1 minuto (ping fora + card V2)
+        # fase 2: aviso de ~1 minuto (menções dentro do card)
         info["confirmacoes"] = set()
-        aviso_ping = None
         aviso_msg = None
         try:
-            aviso_ping = await canal_texto.send(_mencoes())
-            aviso_msg = await canal_texto.send(view=AvisoView())
+            aviso_msg = await canal_texto.send(
+                view=montar_aviso(info, canal_texto.guild)
+            )
         except Exception as e:
             print(f"[timer] erro ao enviar aviso: {e}", flush=True)
 
@@ -986,7 +986,7 @@ async def timer_match(canal_texto: discord.TextChannel):
         except asyncio.TimeoutError:
             break  # tempo esgotado
         # ambos confirmaram -> estende tudo de novo e reinicia o ciclo
-        for m in (aviso_msg, aviso_ping):
+        for m in (aviso_msg,):
             if m:
                 try:
                     await m.delete()
@@ -1190,6 +1190,13 @@ class ContinuarRow(ui.ActionRow):
                 await interaction.response.defer()
         except Exception:
             pass
+        # atualiza o card: quem confirmou vira ✅ (sem menção)
+        try:
+            await interaction.message.edit(
+                view=montar_aviso(info, getattr(interaction, "guild", None))
+            )
+        except Exception:
+            pass
         if len(info["confirmacoes"]) >= 2:
             tick = info.get("tick")
             if tick:
@@ -1223,17 +1230,37 @@ class MatchView(ui.LayoutView):
 
 
 class AvisoView(ui.LayoutView):
-    def __init__(self):
+    def __init__(self, linha1="", linha2="", duracao_txt="25 minutos"):
         super().__init__(timeout=None)
         c = ui.Container(accent_color=config.ACCENT_COLOR)
         c.add_item(ui.TextDisplay("## ⏰ Falta 1 minuto!"))
         c.add_item(ui.TextDisplay(
-            "A conversa vai acabar em **1 minuto**.\n"
-            "Se **os dois** clicarem em **continuar**, o tempo recomeça."
+            "A conversa vai acabar em **1 minuto**.\n\n"
+            f"se os dois clicarem em continuar podem conversar por mais {duracao_txt}."
         ))
+        if linha1 and linha2:
+            c.add_item(ui.TextDisplay(f"{linha1}\n{linha2}"))
         c.add_item(ui.Separator())
         c.add_item(ContinuarRow())
         self.add_item(c)
+
+
+def montar_aviso(info: dict, guild) -> AvisoView:
+    """Card do aviso: menção em quem falta confirmar, ✅ em quem já confirmou."""
+    dur = int(info.get("duracao") or 1500)
+    duracao_txt = "1 hora" if info.get("tipo") == "call" else f"{max(1, dur // 60)} minutos"
+    linhas = []
+    for key in ("u1", "u2"):
+        uid = info.get(key)
+        m = guild.get_member(uid) if (guild and uid) else None
+        p = db.get_profile(uid) or {}
+        nome = (p.get("nome") or "").strip() or (getattr(m, "display_name", "") or "") or "usuário"
+        emoji = genero_emoji(_normaliza_genero(p.get("genero")) or "-")
+        if uid in info.get("confirmacoes", set()):
+            linhas.append(f"{emoji} **{nome}** • ✅")
+        else:
+            linhas.append(f"{emoji} <@{uid}> • ?")
+    return AvisoView(linhas[0], linhas[1], duracao_txt)
 
 
 @bot.event
