@@ -203,18 +203,6 @@ GENEROS = [
     "gênero fluido",
 ]
 
-SEXUALIDADES = [
-    "hétero",
-    "gay",
-    "lésbica",
-    "bi",
-    "pan",
-    "assexual",
-    "demissexual",
-    "queer",
-    "tô descobrindo",
-]
-
 PROCURANDO = list(GENEROS)
 
 # Mapeamento de preferência -> gêneros aceitos (inclui equivalências respeitosas).

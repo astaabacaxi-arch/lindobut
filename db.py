@@ -8,7 +8,7 @@ from typing import Any
 
 import config
 
-PROFILE_FIELDS = {"nome", "idade", "idade_min", "idade_max", "genero", "sexualidade", "procurando"}
+PROFILE_FIELDS = {"nome", "idade", "idade_min", "idade_max", "genero", "procurando"}
 
 
 def _connect() -> sqlite3.Connection:
@@ -30,7 +30,6 @@ def init_db() -> None:
                 idade_min INTEGER,
                 idade_max INTEGER,
                 genero TEXT,
-                sexualidade TEXT,
                 procurando TEXT
             )
         """)
