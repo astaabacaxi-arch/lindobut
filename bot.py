@@ -474,7 +474,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
             max_values=1,
             required=True,
         )
-        self.add_item(ui.Label(text="seu gênero", component=self.genero))
+        self.add_item(ui.Label(text="toque pra selecionar seu gênero", component=self.genero))
 
         # 2) quem procura: pode marcar vários gêneros, mas pelo menos um é obrigatório.
         procurando_atual = _normaliza_procurando_lista(p.get("procurando"))
@@ -483,13 +483,13 @@ class PerfilModal(ui.Modal, title="seu perfil"):
             for g in GENEROS
         ]
         self.procurando = ui.Select(
-            placeholder="selecione quem você procura",
+            placeholder="toque pra selecionar o gênero que você procura",
             options=procurando_opts,
             min_values=1,
             max_values=len(GENEROS),
             required=True,
         )
-        self.add_item(ui.Label(text="quem você procura", component=self.procurando))
+        self.add_item(ui.Label(text="toque pra selecionar o gênero que você procura", component=self.procurando))
 
         # 3) sua idade
         self.idade = ui.Select(
@@ -499,7 +499,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
             max_values=1,
             required=True,
         )
-        self.add_item(ui.Label(text="sua idade", component=self.idade))
+        self.add_item(ui.Label(text="toque pra selecionar sua idade", component=self.idade))
 
         # 4) idade mínima
         self.idade_min = ui.Select(
@@ -509,7 +509,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
             max_values=1,
             required=True,
         )
-        self.add_item(ui.Label(text="idade mínima (do match)", component=self.idade_min))
+        self.add_item(ui.Label(text="idade mínima de quem você procura", component=self.idade_min))
 
         # 5) idade máxima
         self.idade_max = ui.Select(
@@ -519,7 +519,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
             max_values=1,
             required=True,
         )
-        self.add_item(ui.Label(text="idade máxima (do match)", component=self.idade_max))
+        self.add_item(ui.Label(text="idade máxima de quem você procura", component=self.idade_max))
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
