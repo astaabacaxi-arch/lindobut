@@ -326,6 +326,20 @@ def perfil_texto(p: dict) -> str:
     )
 
 
+def perfil_bonito(p: dict) -> str:
+    """Texto de perfil bonito para o embed do match."""
+    nome = (p.get("nome") or "").strip() or "desconhecido"
+    idade = p.get("idade", "?")
+    genero = _normaliza_genero(p.get("genero")) or "-"
+    proc = ", ".join(_normaliza_procurando_lista(p.get("procurando"))) or "-"
+    faixa = _faixa_label(p.get("idade_min"), p.get("idade_max"))
+    return (
+        f"**{nome}**, {idade} anos\n"
+        f"{genero}\n"
+        f"procura: {proc} ({faixa})"
+    )
+
+
 def _faixa_label(idade_min, idade_max) -> str:
     try:
         mn, mx = int(idade_min), int(idade_max)
@@ -667,7 +681,7 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
         if canal_match is not None:
             await _replace_ephemeral(
                 interaction,
-                "você já tá em um match. encerra lá antes de entrar na fila.",
+                "você já tá conversando com alguém. encerra a conversa pra entrar na fila.",
                 delete_after=10,
             )
             return
@@ -786,39 +800,64 @@ async def criar_match(
     if categoria is None:
         categoria = await guild.create_category("💞 Matches Ativos")
 
+    n1 = (p1.get("nome") or getattr(u1, "display_name", "user")).strip()
+    n2 = (p2.get("nome") or getattr(u2, "display_name", "user")).strip()
+    base_nome = f"{sanitize_nome(n1)} ᰔ {sanitize_nome(n2)}"
+
+    # @everyone escondido; os dois só enxergam. Texto: escrevem. Call: só falam no voice.
+    if tipo == "call":
+        user_perms = discord.PermissionOverwrite(
+            view_channel=True, connect=True, speak=True, send_messages=False
+        )
+    else:
+        user_perms = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, connect=True, speak=True
+        )
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        u1: discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True),
-        u2: discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True),
+        u1: user_perms,
+        u2: user_perms,
         guild.me: discord.PermissionOverwrite(
             view_channel=True,
             send_messages=True,
             manage_channels=True,
+            manage_messages=True,
             move_members=True,
         ),
     }
-    n1 = (p1.get("nome") or getattr(u1, "display_name", "user")).strip()
-    n2 = (p2.get("nome") or getattr(u2, "display_name", "user")).strip()
-    nome_canal = (
-        f"{sanitize_nome(n1)} & {sanitize_nome(n2)}"
-        .lower()
-        .replace(" ", "-")[:90]
-    )
 
-    canal_texto = await guild.create_text_channel(
-        nome_canal,
-        category=categoria,
-        overwrites=overwrites,
-        topic=f"Match {n1} & {n2}",
-    )
-
-    canal_voz = None
-    if tipo == "call":
-        canal_voz = await guild.create_voice_channel(
+    # Nome com ᰔ; se o Discord rejeitar (ex.: espaço), cai pra hífen.
+    nome_canal = base_nome[:90]
+    try:
+        canal_texto = await guild.create_text_channel(
             nome_canal,
             category=categoria,
             overwrites=overwrites,
+            topic=f"Match {n1} & {n2}",
         )
+    except discord.HTTPException:
+        nome_canal = base_nome.replace(" ", "-")[:90]
+        canal_texto = await guild.create_text_channel(
+            nome_canal,
+            category=categoria,
+            overwrites=overwrites,
+            topic=f"Match {n1} & {n2}",
+        )
+
+    canal_voz = None
+    if tipo == "call":
+        try:
+            canal_voz = await guild.create_voice_channel(
+                nome_canal,
+                category=categoria,
+                overwrites=overwrites,
+            )
+        except discord.HTTPException:
+            canal_voz = await guild.create_voice_channel(
+                nome_canal.replace(" ", "-")[:90],
+                category=categoria,
+                overwrites=overwrites,
+            )
         for u in (u1, u2):
             if u.voice and u.voice.channel:
                 try:
@@ -828,30 +867,111 @@ async def criar_match(
                 except Exception:
                     pass
 
+    duracao = config.MATCH_TIMER_TEXTO if tipo == "texto" else config.MATCH_TIMER_CALL
     matches_ativos[canal_texto.id] = {
         "u1": u1.id,
         "u2": u2.id,
         "voz": canal_voz.id if canal_voz else None,
+        "tipo": tipo,
+        "duracao": duracao,
+        "confirmacoes": set(),
+        "tick": asyncio.Event(),
     }
 
-    timer_min = max(1, config.MATCH_TIMER_SECONDS // 60)
+    timer_min = max(1, duracao // 60)
     embed = discord.Embed(
-        title="💞 Match encontrado",
-        description=f"Vocês deram match. Este canal fica aberto por **{timer_min} min**",
+        title="💞 Vocês deram match!",
+        description=(
+            f"{u1.mention} e {u2.mention} se conectaram.\n"
+            f"Vocês têm **{timer_min} {'minuto' if timer_min == 1 else 'minutos'}** "
+            f"para {'conversar' if tipo == 'texto' else 'conversar no call'}."
+        ),
         color=config.ACCENT_COLOR_2,
     )
-    embed.add_field(name="Perfil 1", value=perfil_texto(p1)[:1024], inline=False)
-    embed.add_field(name="Perfil 2", value=perfil_texto(p2)[:1024], inline=False)
+    embed.add_field(name=f"👤 {n1}", value=perfil_bonito(p1)[:1024], inline=False)
+    embed.add_field(name=f"👤 {n2}", value=perfil_bonito(p2)[:1024], inline=False)
+    embed.set_footer(text="Clique em 'encerrar conversa' para sair quando quiser.")
     await canal_texto.send(
-        content=f"{u1.mention} {u2.mention}",
+        content=f"{u1.mention} {u2.mention} vocês deram match",
         embed=embed,
         view=EncerrarView(),
     )
-    asyncio.create_task(timer_match(canal_texto, canal_voz))
+    asyncio.create_task(timer_match(canal_texto))
 
 
-async def timer_match(canal_texto: discord.TextChannel, canal_voz):
-    await asyncio.sleep(config.MATCH_TIMER_SECONDS)
+async def timer_match(canal_texto: discord.TextChannel):
+    info = matches_ativos.get(canal_texto.id)
+    if not info:
+        return
+    duracao = info.get("duracao", config.MATCH_TIMER_SECONDS)
+
+    def _mencoes():
+        g = canal_texto.guild
+        m1 = g.get_member(info["u1"])
+        m2 = g.get_member(info["u2"])
+        return (
+            f"{(m1.mention if m1 else f'<@{info['u1']}>')} "
+            f"{(m2.mention if m2 else f'<@{info['u2']}>')}"
+        )
+
+    while True:
+        if matches_ativos.get(canal_texto.id) != info:
+            return
+        info["confirmacoes"] = set()
+        info["tick"].clear()
+
+        # fase 1: espera quase todo o tempo
+        try:
+            await asyncio.wait_for(info["tick"].wait(), timeout=max(1, duracao - 60))
+        except asyncio.TimeoutError:
+            pass
+        else:
+            return  # encerramento antecipado (tick disparado)
+        if matches_ativos.get(canal_texto.id) != info:
+            return
+
+        # fase 2: aviso de 1 minuto com botão de continuar
+        info["confirmacoes"] = set()
+        aviso = discord.Embed(
+            title="⏰ Falta 1 minuto!",
+            description=(
+                "A conversa vai acabar em **1 minuto**.\n"
+                "Cliquem em **continuar conversando** para estender."
+            ),
+            color=config.ACCENT_COLOR_2,
+        )
+        aviso_msg = None
+        try:
+            aviso_msg = await canal_texto.send(
+                content=_mencoes(), embed=aviso, view=ContinuarView()
+            )
+        except Exception as e:
+            print(f"[timer] erro ao enviar aviso: {e}", flush=True)
+
+        try:
+            await asyncio.wait_for(info["tick"].wait(), timeout=60)
+        except asyncio.TimeoutError:
+            break  # tempo esgotado
+        # ambos confirmaram -> estende e reinicia o ciclo
+        if aviso_msg:
+            try:
+                await aviso_msg.delete()
+            except Exception:
+                pass
+        try:
+            await canal_texto.send(
+                content=_mencoes(),
+                embed=discord.Embed(
+                    title="✅ Conversa estendida!",
+                    description="Os dois confirmaram. O tempo recomeçou.",
+                    color=config.ACCENT_COLOR,
+                ),
+            )
+        except Exception:
+            pass
+        continue
+
+    # fim de jogo
     try:
         await canal_texto.send("tempo acabou. encerrando o chat.")
     except Exception:
@@ -863,12 +983,20 @@ async def timer_match(canal_texto: discord.TextChannel, canal_voz):
 async def encerrar_match(canal, motivo="encerrada", ja_avisou=False):
     if canal is None:
         return
-    info = matches_ativos.pop(getattr(canal, "id", None), None)
+    cid = getattr(canal, "id", None)
+    info = matches_ativos.get(cid)
     if info:
+        tick = info.get("tick")
+        if tick:
+            try:
+                tick.set()
+            except Exception:
+                pass
         agora = asyncio.get_event_loop().time()
         for uid in (info.get("u1"), info.get("u2")):
             if uid:
                 cooldowns[uid] = agora + config.COOLDOWN_SECONDS
+    matches_ativos.pop(cid, None)
 
     if not ja_avisou:
         try:
@@ -892,7 +1020,42 @@ async def encerrar_match(canal, motivo="encerrada", ja_avisou=False):
         pass
 
 
-# ---------- Match: embed normal e botão tradicional de encerramento ----------
+# ---------- Match: embed normal e botões tradicionais ----------
+class ContinuarView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="continuar conversando", custom_id="btn_continuar", style=discord.ButtonStyle.success)
+    async def continuar(self, interaction: discord.Interaction, button: ui.Button):
+        ch = interaction.channel
+        info = matches_ativos.get(getattr(ch, "id", None)) if ch else None
+        if not info or interaction.user.id not in (info.get("u1"), info.get("u2")):
+            await _silent_ack(interaction)
+            return
+        info["confirmacoes"].add(interaction.user.id)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+        except Exception:
+            pass
+        if len(info["confirmacoes"]) >= 2:
+            tick = info.get("tick")
+            if tick:
+                try:
+                    tick.set()
+                except Exception:
+                    pass
+            try:
+                await interaction.followup.send("os dois confirmaram! estendendo a conversa.", ephemeral=True)
+            except Exception:
+                pass
+        else:
+            try:
+                await interaction.followup.send("você confirmou! falta o outro confirmar.", ephemeral=True)
+            except Exception:
+                pass
+
+
 class EncerrarView(ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -911,6 +1074,7 @@ async def on_ready():
     print(f"🔥 {bot.user} online! Servidores: {len(bot.guilds)}", flush=True)
     bot.add_view(PainelView())
     bot.add_view(EncerrarView())
+    bot.add_view(ContinuarView())
     try:
         # Sincroniza a árvore vazia para remover o antigo slash /setup.
         await tree.sync()
