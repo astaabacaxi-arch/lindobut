@@ -2,3 +2,7 @@
 *.db
 __pycache__/
 *.py[cod]
+.token
+*.token
+preview_*.py
+apply_round.py

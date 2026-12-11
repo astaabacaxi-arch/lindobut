@@ -96,50 +96,6 @@ async def _silent_ack(interaction: discord.Interaction):
         pass
 
 
-async def _status_exists(entry: dict) -> bool:
-    ix, mid, kind = entry["ix"], entry["mid"], entry["kind"]
-    try:
-        if kind == "original":
-            await ix.fetch_original_response()
-        else:
-            await ix.followup.fetch_message(mid)
-        return True
-    except Exception:
-        return False
-
-
-async def _status_destroy(entry: dict) -> bool:
-    """Apaga a mensagem de status. True somente se ela realmente sumiu."""
-    ix, mid, kind = entry["ix"], entry["mid"], entry["kind"]
-    if kind == "original":
-        # Mensagem criada via response.send_message: só a rota @original alcança
-        # (delete por ID numérico devolve 404 mesmo com a mensagem viva).
-        try:
-            await ix.delete_original_response()
-            return True
-        except discord.NotFound:
-            return True
-        except Exception:
-            pass
-        try:
-            await ix.followup.delete_message(mid)
-            return True
-        except discord.NotFound:
-            return True
-        except Exception:
-            pass
-        return not await _status_exists(entry)
-    # followup: só por ID. NUNCA tocar o @original deste ix — em clique de botão
-    # reconhecido com defer() sem thinking, o @original é a mensagem do PAINEL.
-    try:
-        await ix.followup.delete_message(mid)
-        return True
-    except discord.NotFound:
-        return True
-    except Exception:
-        return not await _status_exists(entry)
-
-
 def _status_components(content: str) -> ui.LayoutView:
     """Render every queue/status reply as a Components V2 card."""
     layout = ui.LayoutView(timeout=None)
@@ -148,8 +104,6 @@ def _status_components(content: str) -> ui.LayoutView:
     layout.add_item(card)
     return layout
 
-
-EPHEMERAL_TTL = 14
 
 
 async def _delete_ephemeral(entry: dict):
@@ -164,19 +118,8 @@ async def _delete_ephemeral(entry: dict):
         print(f"[ui] não foi possível apagar a resposta efêmera: {e}", flush=True)
 
 
-async def _expire_ephemeral(uid: int, entry: dict):
-    await asyncio.sleep(EPHEMERAL_TTL)
-    await _delete_ephemeral(entry)
-    if _last_ephemeral.get(uid) is entry:
-        _last_ephemeral.pop(uid, None)
-
-
-def _schedule_ephemeral_expiry(uid: int, entry: dict):
-    asyncio.create_task(_expire_ephemeral(uid, entry))
-
-
-async def _replace_ephemeral(interaction: discord.Interaction, content: str = None, *, embed=None, view=None, delete_after: int = 14):
-    """Mantém só uma resposta efêmera por usuário; apaga em 14s ou ao substituí-la."""
+async def _replace_ephemeral(interaction: discord.Interaction, content: str = None):
+    """Mantém só uma resposta efêmera por usuário (substitui a anterior)."""
     uid = interaction.user.id
     content = (content or "").rstrip().rstrip(".")
     status_view = _status_components(str(content or ""))
@@ -209,8 +152,6 @@ GENEROS = [
     "gênero fluido",
 ]
 
-PROCURANDO = list(GENEROS)
-
 GENERO_EMOJI = {
     "homem": "👦",
     "mulher": "👩",
@@ -242,18 +183,6 @@ PROCURANDO_MATCH = {
     "Feminino": {"mulher", "mulher trans", "Feminino"},
     "Não-binário": {"não-binário", "Não-binário"},
 }
-
-FAIXAS_ETARIAS = [
-    ("18-20", 18, 20),
-    ("21-25", 21, 25),
-    ("26-30", 26, 30),
-    ("31-35", 31, 35),
-    ("36-40", 36, 40),
-    ("41-45", 41, 45),
-    ("46-55", 46, 55),
-    ("56+", 56, 120),
-    ("18+ (qualquer)", 18, 120),
-]
 
 
 def sanitize_nome(s: str) -> str:
@@ -334,47 +263,12 @@ def compativel(a: dict, b: dict) -> bool:
     return True
 
 
-def perfil_texto(p: dict) -> str:
-    faixa = _faixa_label(p.get("idade_min"), p.get("idade_max"))
-    nome = (p.get("nome") or "").strip()
-    titulo = f"**{nome}**, {p.get('idade','?')} anos" if nome else f"**{p.get('idade','?')} anos**"
-    proc = ", ".join(_normaliza_procurando_lista(p.get("procurando"))) or "-"
-    genero = _normaliza_genero(p.get("genero")) or "-"
-    return (
-        f"{titulo}\n"
-        f"gênero: {genero}\n"
-        f"procura: {proc} (faixa {faixa})"
-    )
-
-
 def perfil_bonito(p: dict) -> tuple[str, str]:
     """Retorna (linha do nome com emoji, linha de detalhe) para o embed do match."""
     nome = (p.get("nome") or "").strip() or "usuário"
     idade = p.get("idade", "?")
     genero = _normaliza_genero(p.get("genero")) or "-"
     return f"{genero_emoji(genero)} **{nome}**", f"{idade} anos • {genero}"
-
-
-def _faixa_label(idade_min, idade_max) -> str:
-    try:
-        mn, mx = int(idade_min), int(idade_max)
-    except Exception:
-        return "-"
-    for label, a, b in FAIXAS_ETARIAS:
-        if (a, b) == (mn, mx):
-            return label
-    return f"{mn}-{mx}"
-
-
-def _faixa_value(idade_min, idade_max) -> str | None:
-    try:
-        mn, mx = int(idade_min), int(idade_max)
-    except Exception:
-        return None
-    for label, a, b in FAIXAS_ETARIAS:
-        if (a, b) == (mn, mx):
-            return label
-    return "__custom__"
 
 
 def usuario_em_match(uid: int) -> int | None:
@@ -386,44 +280,10 @@ def usuario_em_match(uid: int) -> int | None:
 
 
 # ---------- perfil (1 formulário) ----------
-# faixas antigas (compat de exibição para perfis já salvos)
-FAIXAS = [
-    ("14-17", 14, 17),
-    ("18-20", 18, 20),
-    ("18-24", 18, 24),
-    ("21-25", 21, 25),
-    ("25-30+", 25, 99),
-    ("18-30+", 18, 99),
-    ("14+ (qualquer)", 14, 99),
-]
-
-FAIXAS_ETARIAS = [
-    ("18-20", 18, 20),
-    ("21-25", 21, 25),
-    ("26-30", 26, 30),
-    ("31-35", 31, 35),
-    ("36-40", 36, 40),
-    ("41-45", 41, 45),
-    ("46-55", 46, 55),
-    ("56+", 56, 120),
-    ("18+ (qualquer)", 18, 120),
-]
-
 _GENERO_OLD = {
     "Masculino": "homem",
     "Feminino": "mulher",
     "Não-binário": "não-binário",
-}
-_SEX_OLD = {
-    "Hétero": "hétero",
-    "Gay": "gay",
-    "Lésbica": "lésbica",
-    "Bissexual": "bi",
-    "Pansexual": "pan",
-    "Assexual": "assexual",
-    "Demissexual": "demissexual",
-    "Questionando": "tô descobrindo",
-    "Queer": "queer",
 }
 _PROC_OLD = {
     "Todos": "todo mundo",
@@ -438,11 +298,6 @@ def _normaliza_genero(v):
     return _GENERO_OLD.get(v, v)
 
 
-def _normaliza_sex(v):
-    v = (v or "").strip()
-    return _SEX_OLD.get(v, v)
-
-
 def _normaliza_procurando_lista(valor):
     vals = _procurando_lista(valor)
     out = []
@@ -455,22 +310,6 @@ def _normaliza_procurando_lista(valor):
             seen.add(v)
             res.append(v)
     return res
-
-
-def _faixa_label(idade_min, idade_max) -> str:
-    try:
-        mn, mx = int(idade_min), int(idade_max)
-    except Exception:
-        return "-"
-    for label, a, b in FAIXAS:
-        if (a, b) == (mn, mx):
-            return label
-    for label, a, b in FAIXAS_ETARIAS:
-        if (a, b) == (mn, mx):
-            return label
-    if mx >= 99:
-        return f"{mn}+"
-    return f"{mn}-{mx}"
 
 
 def _age_select_options(default_value, *, min_age=14, max_age=30):
@@ -556,17 +395,17 @@ class PerfilModal(ui.Modal, title="seu perfil"):
             idade_min = int(self.idade_min.values[0])
             idade_max = int(self.idade_max.values[0])
         except (ValueError, IndexError):
-            await _replace_ephemeral(interaction, "algo deu errado. tenta de novo.", delete_after=8)
+            await _replace_ephemeral(interaction, "algo deu errado. tenta de novo.")
             return
 
         if idade < 14 or idade > 30:
-            await _replace_ephemeral(interaction, "sua idade precisa ser entre 14 e 30.", delete_after=8)
+            await _replace_ephemeral(interaction, "sua idade precisa ser entre 14 e 30.")
             return
         if idade_min < 14 or idade_max > 30:
-            await _replace_ephemeral(interaction, "a faixa de idade precisa ser entre 14 e 30.", delete_after=8)
+            await _replace_ephemeral(interaction, "a faixa de idade precisa ser entre 14 e 30.")
             return
         if idade_min > idade_max:
-            await _replace_ephemeral(interaction, "a idade mínima não pode ser maior que a máxima.", delete_after=8)
+            await _replace_ephemeral(interaction, "a idade mínima não pode ser maior que a máxima.")
             return
 
         genero = self.genero.values[0]
@@ -584,7 +423,6 @@ class PerfilModal(ui.Modal, title="seu perfil"):
         await _replace_ephemeral(
             interaction,
             "perfil pronto. agora é só entrar na fila.",
-            delete_after=10,
         )
 
 
@@ -629,7 +467,7 @@ class PainelRow2(ui.ActionRow):
             print(f"[perfil] erro ao abrir modal: {e}", flush=True)
             try:
                 if not interaction.response.is_done():
-                    await _replace_ephemeral(interaction, "não consegui abrir o perfil agora. tenta de novo.", delete_after=8)
+                    await _replace_ephemeral(interaction, "não consegui abrir o perfil agora. tenta de novo.")
             except Exception:
                 pass
 
@@ -658,13 +496,11 @@ class PainelRow2(ui.ActionRow):
             await _replace_ephemeral(
                 interaction,
                 f"você saiu da fila de {' e '.join(partes)}.",
-                delete_after=8,
             )
         else:
             await _replace_ephemeral(
                 interaction,
                 "você não tava em nenhuma fila.",
-                delete_after=6,
             )
 
 
@@ -698,7 +534,6 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             await _replace_ephemeral(
                 interaction,
                 "você já tá conversando com alguém. encerra a conversa pra entrar na fila.",
-                delete_after=10,
             )
             return
 
@@ -707,7 +542,6 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             await _replace_ephemeral(
                 interaction,
                 f"você já tá na fila de **{nome_fila}**.",
-                delete_after=8,
             )
             return
 
@@ -719,7 +553,6 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             await _replace_ephemeral(
                 interaction,
                 f"espera {segundos}s pra entrar de novo.",
-                delete_after=8,
             )
             return
 
@@ -728,7 +561,6 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             await _replace_ephemeral(
                 interaction,
                 "configure seu perfil antes de continuar.",
-                delete_after=12,
             )
             return
 
@@ -777,7 +609,6 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             await _replace_ephemeral(
                 interaction,
                 f"você entrou na fila de **{nome_fila}**.",
-                delete_after=10,
             )
             return
 
@@ -787,7 +618,6 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
     await _replace_ephemeral(
         interaction,
         f"match com **{nome_outro}**. abre o canal privado.",
-        delete_after=15,
     )
     try:
         await criar_match(interaction.guild, interaction.user, outro, p, outro_p, tipo)
@@ -797,7 +627,6 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             await _replace_ephemeral(
                 interaction,
                 "deu erro ao criar o canal do match. tenta de novo.",
-                delete_after=15,
             )
         except Exception:
             pass
@@ -811,10 +640,6 @@ async def criar_match(
     p2: dict,
     tipo: str,
 ):
-    categoria = discord.utils.get(guild.categories, name="💞 Matches Ativos")
-    if categoria is None:
-        categoria = await guild.create_category("💞 Matches Ativos")
-
     n1 = (p1.get("nome") or getattr(u1, "display_name", "user")).strip()
     n2 = (p2.get("nome") or getattr(u2, "display_name", "user")).strip()
     base_nome = f"{sanitize_nome(n1)} ᰔ {sanitize_nome(n2)}"
@@ -854,7 +679,6 @@ async def criar_match(
     try:
         canal_texto = await guild.create_text_channel(
             nome_canal,
-            category=categoria,
             overwrites=overwrites,
             topic=f"Match {n1} & {n2}",
         )
@@ -862,7 +686,6 @@ async def criar_match(
         nome_canal = base_nome.replace(" ", "-")[:90]
         canal_texto = await guild.create_text_channel(
             nome_canal,
-            category=categoria,
             overwrites=overwrites,
             topic=f"Match {n1} & {n2}",
         )
@@ -870,17 +693,23 @@ async def criar_match(
     canal_voz = None
     if tipo == "call":
         try:
-            canal_voz = await guild.create_voice_channel(
-                nome_canal,
-                category=categoria,
-                overwrites=overwrites,
-            )
-        except discord.HTTPException:
-            canal_voz = await guild.create_voice_channel(
-                nome_canal.replace(" ", "-")[:90],
-                category=categoria,
-                overwrites=overwrites,
-            )
+            try:
+                canal_voz = await guild.create_voice_channel(
+                    nome_canal,
+                    overwrites=overwrites,
+                )
+            except discord.HTTPException:
+                canal_voz = await guild.create_voice_channel(
+                    nome_canal.replace(" ", "-")[:90],
+                    overwrites=overwrites,
+                )
+        except Exception:
+            # sem voz nao serve: apaga o texto pra nao deixar canal orfao
+            try:
+                await canal_texto.delete()
+            except Exception:
+                pass
+            raise
         for u in (u1, u2):
             if u.voice and u.voice.channel:
                 try:
@@ -941,15 +770,6 @@ async def timer_match(canal_texto: discord.TextChannel):
     if not info:
         return
     end_at = info["started_at"] + info["duracao"]
-
-    def _mencoes():
-        g = canal_texto.guild
-        m1 = g.get_member(info["u1"])
-        m2 = g.get_member(info["u2"])
-        return (
-            f"{(m1.mention if m1 else f'<@{info['u1']}>')} "
-            f"{(m2.mention if m2 else f'<@{info['u2']}>')}"
-        )
 
     while True:
         if matches_ativos.get(canal_texto.id) != info:
@@ -1131,20 +951,27 @@ async def restaurar_matches(guild: discord.Guild):
             "tick": asyncio.Event(),
         }
         asyncio.create_task(timer_match(ch))
-    # 2) fecha canais orfaos (sem sessao) na categoria de matches
-    cat = discord.utils.get(guild.categories, name="💞 Matches Ativos")
-    if cat:
-        for ch in list(cat.text_channels):
-            if ch.id in matches_ativos:
-                continue
-            for v in list(cat.voice_channels):
-                if v.name == ch.name:
-                    try:
-                        await v.delete()
-                    except Exception:
-                        pass
+    # 2) fecha canais orfaos de match (sem sessao ativa)
+    ativos_voz = {info.get("voz") for info in matches_ativos.values()}
+    for ch in list(guild.text_channels):
+        if ch.id in matches_ativos:
+            continue
+        if not (ch.topic or "").startswith("Match "):
+            continue
+        for v in list(guild.voice_channels):
+            if v.name == ch.name and v.id not in ativos_voz:
+                try:
+                    await v.delete()
+                except Exception:
+                    pass
+        try:
+            await ch.delete()
+        except Exception:
+            pass
+    for v in list(guild.voice_channels):
+        if "ᰔ" in v.name and v.id not in ativos_voz:
             try:
-                await ch.delete()
+                await v.delete()
             except Exception:
                 pass
 
@@ -1158,14 +985,16 @@ class EncerrarRow(ui.ActionRow):
             return
         ch = interaction.channel
         info = matches_ativos.get(getattr(ch, "id", None))
-        if info and (time.time() - info.get("started_at", 0)) < 30:
+        if info is None:
+            await _silent_ack(interaction)
+            return
+        if (time.time() - info.get("started_at", 0)) < 30:
             await _replace_ephemeral(
                 interaction,
                 "você só pode encerrar a conversa depois de 30 segundos.",
-                delete_after=8,
             )
             return
-        await _replace_ephemeral(interaction, "encerrando...", delete_after=5)
+        await _replace_ephemeral(interaction, "encerrando...")
         await encerrar_match(interaction.channel, motivo="encerrada por alguém do match")
 
 

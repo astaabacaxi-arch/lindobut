@@ -96,15 +96,6 @@ def _pair(user_a: int | str, user_b: int | str) -> tuple[str, str]:
     return a, b
 
 
-def has_matched(user_a: int | str, user_b: int | str) -> bool:
-    a, b = _pair(user_a, user_b)
-    with _connect() as conn:
-        return conn.execute(
-            "SELECT 1 FROM matched_pairs WHERE user_low = ? AND user_high = ?",
-            (a, b),
-        ).fetchone() is not None
-
-
 def record_match(user_a: int | str, user_b: int | str) -> None:
     a, b = _pair(user_a, user_b)
     with _connect() as conn:
