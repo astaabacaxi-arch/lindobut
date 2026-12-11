@@ -20,22 +20,34 @@ jobs:
       GUILD_ID: ${{ secrets.GUILD_ID }}
       DB_PATH: /home/runner/itinder.db
     steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: supervisor (clone -> run -> on exit wait 5s -> re-clone -> run)
         run: |
           set -u
           REPO_URL="https://github.com/${{ github.repository }}.git"
           START=$(date +%s)
           EDGE=$(( 354 * 60 ))   # re-dispatch aos 354 min, antes do cap de 6h
+          FAIL=0
+          echo "python: $(python --version 2>&1)"
+          python -c "import discord, sys; print('discord.py', discord.__version__, '| py', sys.version.split()[0])"
           while true; do
-            echo "== clonando $REPO_URL =="
+            echo "== [$(date -u +%H:%M:%S)] clonando =="
             rm -rf work
             git clone --depth 1 "$REPO_URL" work
             cd work
             python -m pip install -q -r requirements.txt
-            echo "== rodando bot (timeout 355m) =="
-            timeout -k 10 355m python bot.py; RC=$?
-            echo "== bot saiu (rc=$RC); aguardando 5s =="
+            echo "== [$(date -u +%H:%M:%S)] rodando bot (timeout 355m) =="
+            timeout -k 10 355m python -u bot.py > /tmp/bot.out 2>&1; RC=$?
+            echo "== bot saiu rc=$RC =="
+            tail -n 25 /tmp/bot.out
             cd ..
+            if [ "$RC" -ne 0 ]; then FAIL=$((FAIL+1)); else FAIL=0; fi
+            if [ "$FAIL" -ge 5 ]; then
+              echo "== 5 falhas seguidas; encerrando para expor o log =="
+              exit 1
+            fi
             ELAPSED=$(( $(date +%s) - START ))
             if [ "$ELAPSED" -ge "$EDGE" ]; then
               echo "== borda de 6h: re-dispatch UMA vez =="
