@@ -434,9 +434,7 @@ class PainelRow1(ui.ActionRow):
         style=discord.ButtonStyle.success,
     )
     async def fila_texto_btn(self, interaction: discord.Interaction, button: ui.Button):
-        if _debounce(interaction.user.id, "fila_texto"):
-            await _silent_ack(interaction)
-            return
+        # sem debounce: todo clique responde com o estado atual da fila
         await toggle_fila(interaction, "texto")
 
     @ui.button(
@@ -445,9 +443,7 @@ class PainelRow1(ui.ActionRow):
         style=discord.ButtonStyle.success,
     )
     async def fila_call_btn(self, interaction: discord.Interaction, button: ui.Button):
-        if _debounce(interaction.user.id, "fila_call"):
-            await _silent_ack(interaction)
-            return
+        # sem debounce: todo clique responde com o estado atual da fila
         await toggle_fila(interaction, "call")
 
 
