@@ -209,6 +209,21 @@ GENEROS = [
 
 PROCURANDO = list(GENEROS)
 
+GENERO_EMOJI = {
+    "homem": "👦",
+    "mulher": "👩",
+    "homem trans": "👦",
+    "mulher trans": "👩",
+    "não-binário": "🧑",
+    "agênero": "⚪",
+    "gênero fluido": "🌈",
+}
+
+
+def genero_emoji(genero: str) -> str:
+    return GENERO_EMOJI.get(_normaliza_genero(genero), "🧑")
+
+
 # Mapeamento de preferência -> gêneros aceitos (inclui equivalências respeitosas).
 # "homens" inclui homem cis e homem trans; "mulheres" inclui mulher cis e mulher trans.
 PROCURANDO_MATCH = {
@@ -330,12 +345,12 @@ def perfil_texto(p: dict) -> str:
     )
 
 
-def perfil_bonito(p: dict) -> str:
-    """Texto de perfil bonito para o embed do match (sem 'procura')."""
+def perfil_bonito(p: dict) -> tuple[str, str]:
+    """Retorna (linha do nome com emoji, linha de detalhe) para o embed do match."""
     nome = (p.get("nome") or "").strip() or "usuário"
     idade = p.get("idade", "?")
     genero = _normaliza_genero(p.get("genero")) or "-"
-    return f"**{nome}**, {idade} anos\n{genero}"
+    return f"{genero_emoji(genero)} {nome}", f"{idade} anos • {genero}"
 
 
 def _faixa_label(idade_min, idade_max) -> str:
@@ -897,20 +912,20 @@ async def criar_match(
     asyncio.create_task(_persist_now())
 
     timer_min = max(1, duracao // 60)
+    n1_line, n1_det = perfil_bonito(p1)
+    n2_line, n2_det = perfil_bonito(p2)
     embed = discord.Embed(
-        title="Vocês deram match!",
+        title="💞 vocês deram match!",
         description=(
-            f"{u1.mention} e {u2.mention} se conectaram.\n"
             f"Vocês têm **{timer_min} {'minuto' if timer_min == 1 else 'minutos'}** "
             f"para {'conversar' if tipo == 'texto' else 'conversar no call'}."
         ),
         color=config.ACCENT_COLOR,
     )
-    embed.add_field(name=n1, value=perfil_bonito(p1)[:1024], inline=False)
-    embed.add_field(name=n2, value=perfil_bonito(p2)[:1024], inline=False)
-    embed.set_footer(text="Clique em 'encerrar conversa' para sair quando quiser.")
+    embed.add_field(name=n1_line, value=n1_det, inline=False)
+    embed.add_field(name=n2_line, value=n2_det, inline=False)
     await canal_texto.send(
-        content=f"{u1.mention} {u2.mention} vocês deram match",
+        content=f"{u1.mention} ᰔ {u2.mention}",
         embed=embed,
         view=EncerrarView(),
     )
@@ -1009,17 +1024,18 @@ async def encerrar_match(canal, motivo="encerrada", ja_avisou=False):
         return
     cid = getattr(canal, "id", None)
     info = matches_ativos.get(cid)
-    if info:
-        tick = info.get("tick")
-        if tick:
-            try:
-                tick.set()
-            except Exception:
-                pass
-        agora = asyncio.get_event_loop().time()
-        for uid in (info.get("u1"), info.get("u2")):
-            if uid:
-                cooldowns[uid] = agora + config.COOLDOWN_SECONDS
+    if info is None:
+        return  # canal não é um match rastreado: não apaga
+    tick = info.get("tick")
+    if tick:
+        try:
+            tick.set()
+        except Exception:
+            pass
+    agora = asyncio.get_event_loop().time()
+    for uid in (info.get("u1"), info.get("u2")):
+        if uid:
+            cooldowns[uid] = agora + config.COOLDOWN_SECONDS
     matches_ativos.pop(cid, None)
     try:
         db.end_session(cid)
