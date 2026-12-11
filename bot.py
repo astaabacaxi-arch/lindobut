@@ -1086,6 +1086,29 @@ def montar_aviso(info: dict, guild) -> AvisoView:
     return AvisoView(linhas[0], linhas[1], duracao_txt)
 
 
+# --- Filtro de links: qualquer link que alguém mandar em qualquer chat é apagado na hora ---
+LINK_RE = re.compile(
+    r"(https?://\S+"
+    r"|www\.\S+"
+    r"|discord(?:\.gg|\.me|\.io|\.com/invite)/[a-z0-9-]+"
+    r"|(?<![\w-])[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|gg|io|dev|app|br|tv|ly|to|cc|me|co|xyz|site|online|store|fun|icu|click|link|page|bio|info|us|uk)(?![\w-]))",
+    re.IGNORECASE,
+)
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    # bots são isentos; gente não manda link em lugar nenhum do servidor
+    if message.author.bot or message.guild is None:
+        return
+    if LINK_RE.search(message.content or ""):
+        try:
+            await message.delete()
+            print(f"[filtro] link apagado: {message.author} em #{message.channel}", flush=True)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+
 @bot.event
 async def on_ready():
     print(f"🔥 {bot.user} online! Servidores: {len(bot.guilds)}", flush=True)
