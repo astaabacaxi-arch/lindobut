@@ -11,6 +11,7 @@ import subprocess
 import time
 import discord
 from discord import app_commands, ui
+from discord.components import MediaGalleryItem
 
 import config
 import db
@@ -24,6 +25,8 @@ intents.voice_states = True
 
 bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
+
+BANNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "banner.png")
 
 fila_texto: set[int] = set()
 fila_call: set[int] = set()
@@ -915,18 +918,23 @@ async def criar_match(
     n1_line, n1_det = perfil_bonito(p1)
     n2_line, n2_det = perfil_bonito(p2)
     linha = f"{u1.mention} {u2.mention} Vocês deram match 💗"
-    embed = discord.Embed(
-        description=(
-            f"{n1_line} • {n1_det}\n"
-            f"{n2_line} • {n2_det}"
+    tempo = (
+        f"Vocês têm **{timer_min} {'minuto' if timer_min == 1 else 'minutos'}** "
+        f"para {'conversar' if tipo == 'texto' else 'conversar no call'} — boa sorte!"
+    )
+    # 1) ping fora do embed (mensagem simples)
+    await canal_texto.send(linha)
+    # 2) card Components V2 (banner + heading + perfis + tempo + botao)
+    com_banner = os.path.exists(BANNER)
+    await canal_texto.send(
+        view=MatchView(
+            f"{n1_line} • {n1_det}",
+            f"{n2_line} • {n2_det}",
+            tempo,
+            com_banner=com_banner,
         ),
-        color=config.ACCENT_COLOR,
+        **({"file": discord.File(BANNER)} if com_banner else {}),
     )
-    embed.set_footer(
-        text=f"Vocês têm {timer_min} {'minuto' if timer_min == 1 else 'minutos'} "
-             f"para {'conversar' if tipo == 'texto' else 'conversar no call'}."
-    )
-    await canal_texto.send(content=linha, embed=embed, view=EncerrarView())
     asyncio.create_task(timer_match(canal_texto))
 
 
@@ -964,20 +972,13 @@ async def timer_match(canal_texto: discord.TextChannel):
         if matches_ativos.get(canal_texto.id) != info:
             return
 
-        # fase 2: aviso de ~1 minuto com botão de continuar
+        # fase 2: aviso de ~1 minuto (ping fora + card V2)
         info["confirmacoes"] = set()
-        aviso = discord.Embed(
-            description=(
-                "A conversa vai acabar em **1 minuto**.\n"
-                "Cliquem em **continuar** para estender."
-            ),
-            color=config.ACCENT_COLOR,
-        )
+        aviso_ping = None
         aviso_msg = None
         try:
-            aviso_msg = await canal_texto.send(
-                content=_mencoes(), embed=aviso, view=ContinuarView()
-            )
+            aviso_ping = await canal_texto.send(_mencoes())
+            aviso_msg = await canal_texto.send(view=AvisoView())
         except Exception as e:
             print(f"[timer] erro ao enviar aviso: {e}", flush=True)
 
@@ -988,14 +989,15 @@ async def timer_match(canal_texto: discord.TextChannel):
         except asyncio.TimeoutError:
             break  # tempo esgotado
         # ambos confirmaram -> estende tudo de novo e reinicia o ciclo
-        if aviso_msg:
-            try:
-                await aviso_msg.delete()
-            except Exception:
-                pass
+        for m in (aviso_msg, aviso_ping):
+            if m:
+                try:
+                    await m.delete()
+                except Exception:
+                    pass
         try:
             await canal_texto.send(
-                f"{_mencoes()}\n✅ Conversa estendida! Os dois confirmaram. O tempo recomeçou."
+                "✅ Conversa estendida! Os dois confirmaram — o tempo recomeçou."
             )
         except Exception:
             pass
@@ -1149,11 +1151,8 @@ async def restaurar_matches(guild: discord.Guild):
                 pass
 
 
-# ---------- Match: mensagem classica (content fora + embed + botao) ----------
-class EncerrarView(ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
+# ---------- Match: card Components V2 (padrao do painel) ----------
+class EncerrarRow(ui.ActionRow):
     @ui.button(label="encerrar", custom_id="btn_encerrar", style=discord.ButtonStyle.danger)
     async def encerrar(self, interaction: discord.Interaction, button: ui.Button):
         if _debounce(interaction.user.id, "encerrar", window=3.0):
@@ -1172,10 +1171,7 @@ class EncerrarView(ui.View):
         await encerrar_match(interaction.channel, motivo="encerrada por alguém do match")
 
 
-class ContinuarView(ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
+class ContinuarRow(ui.ActionRow):
     @ui.button(label="continuar", custom_id="btn_continuar", style=discord.ButtonStyle.success)
     async def continuar(self, interaction: discord.Interaction, button: ui.Button):
         ch = interaction.channel
@@ -1215,12 +1211,40 @@ class ContinuarView(ui.View):
                 pass
 
 
+class MatchView(ui.LayoutView):
+    def __init__(self, p1="", p2="", tempo="", com_banner=True):
+        super().__init__(timeout=None)
+        c = ui.Container(accent_color=config.ACCENT_COLOR)
+        if com_banner:
+            c.add_item(ui.MediaGallery(MediaGalleryItem("attachment://banner.png")))
+        c.add_item(ui.TextDisplay("## 💗 Bora conversar!"))
+        c.add_item(ui.TextDisplay(f"- {p1}\n- {p2}"))
+        c.add_item(ui.TextDisplay(tempo))
+        c.add_item(ui.Separator())
+        c.add_item(EncerrarRow())
+        self.add_item(c)
+
+
+class AvisoView(ui.LayoutView):
+    def __init__(self):
+        super().__init__(timeout=None)
+        c = ui.Container(accent_color=config.ACCENT_COLOR)
+        c.add_item(ui.TextDisplay("## ⏰ Falta 1 minuto!"))
+        c.add_item(ui.TextDisplay(
+            "A conversa vai acabar em **1 minuto**.\n"
+            "Se **os dois** clicarem em **continuar**, o tempo recomeça."
+        ))
+        c.add_item(ui.Separator())
+        c.add_item(ContinuarRow())
+        self.add_item(c)
+
+
 @bot.event
 async def on_ready():
     print(f"🔥 {bot.user} online! Servidores: {len(bot.guilds)}", flush=True)
     bot.add_view(PainelView())
-    bot.add_view(EncerrarView())
-    bot.add_view(ContinuarView())
+    bot.add_view(MatchView(com_banner=False))
+    bot.add_view(AvisoView())
     try:
         # Sincroniza a árvore vazia para remover o antigo slash /setup.
         await tree.sync()
