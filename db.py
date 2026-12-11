@@ -34,12 +34,19 @@ def init_db() -> None:
                 procurando TEXT
             )
         """)
-        conn.execute("""            
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS matched_pairs (
                 user_low TEXT NOT NULL,
                 user_high TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (user_low, user_high)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS fila (
+                tipo TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                PRIMARY KEY (tipo, user_id)
             )
         """)
         conn.execute("""
@@ -105,6 +112,35 @@ def record_match(user_a: int | str, user_b: int | str) -> None:
             "INSERT OR IGNORE INTO matched_pairs (user_low, user_high) VALUES (?, ?)",
             (a, b),
         )
+
+
+def fila_add(tipo: str, user_id: int | str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO fila (tipo, user_id) VALUES (?, ?)",
+            (tipo, str(user_id)),
+        )
+
+
+def fila_remove(tipo: str, user_id: int | str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "DELETE FROM fila WHERE tipo = ? AND user_id = ?",
+            (tipo, str(user_id)),
+        )
+
+
+def fila_remove_user(user_id: int | str) -> None:
+    with _connect() as conn:
+        conn.execute("DELETE FROM fila WHERE user_id = ?", (str(user_id),))
+
+
+def fila_load(tipo: str) -> set[int]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT user_id FROM fila WHERE tipo = ?", (tipo,)
+        ).fetchall()
+        return {int(r[0]) for r in rows}
 
 
 def open_session(channel_id, voice_id, u1, u2, tipo, started_at, duration) -> None:

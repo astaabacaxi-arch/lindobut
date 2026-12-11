@@ -196,7 +196,6 @@ async def _replace_ephemeral(interaction: discord.Interaction, content: str = No
                 kind = "followup"
             entry = {"ix": interaction, "mid": msg.id, "kind": kind}
             _last_ephemeral[uid] = entry
-            _schedule_ephemeral_expiry(uid, entry)
         except Exception as e:
             print(f"[ui] falha ao enviar mensagem efêmera: {e}", flush=True)
 
@@ -648,6 +647,7 @@ class PainelRow2(ui.ActionRow):
             estava_call = interaction.user.id in fila_call
             fila_texto.discard(interaction.user.id)
             fila_call.discard(interaction.user.id)
+            db.fila_remove_user(interaction.user.id)
 
         if estava_texto or estava_call:
             partes = []
@@ -702,12 +702,11 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             )
             return
 
-        # Toggle: se já está na fila, sai só dessa fila.
+        # Já está na fila: só o botão "sair das filas" (vermelho) tira.
         if uid in fila:
-            fila.discard(uid)
             await _replace_ephemeral(
                 interaction,
-                f"você saiu da fila de **{nome_fila}**.",
+                f"você já tá na fila de **{nome_fila}**.",
                 delete_after=8,
             )
             return
@@ -740,6 +739,7 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             if usuario_em_match(outro_id) is not None:
                 # Defesa: não casa com quem já está em match ativo.
                 fila.discard(outro_id)
+                db.fila_remove(tipo, outro_id)
                 continue
             outro_p = db.get_profile(outro_id)
             if not outro_p or not perfil_completo(outro_p):
@@ -756,6 +756,7 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
                     outro = None
             if outro is None:
                 fila.discard(outro_id)
+                db.fila_remove(tipo, outro_id)
                 continue
 
             # Remove ambos das duas filas para evitar dois matches simultâneos.
@@ -763,13 +764,16 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             fila_call.discard(uid)
             fila_texto.discard(outro_id)
             fila_call.discard(outro_id)
+            db.fila_remove_user(uid)
+            db.fila_remove_user(outro_id)
             db.record_match(uid, outro_id)
             match_info = (outro, p, outro_p)
             break
 
         if match_info is None:
-            # Ninguém compatível agora: entra (ou permanece) na fila.
+            # Ninguém compatível agora: entra na fila.
             fila.add(uid)
+            db.fila_add(tipo, uid)
             await _replace_ephemeral(
                 interaction,
                 f"você entrou na fila de **{nome_fila}**.",
@@ -1283,6 +1287,14 @@ async def on_ready():
     global RESTAURADO, PERSIST_STARTED
     if not RESTAURADO:
         RESTAURADO = True
+        try:
+            fila_texto.clear()
+            fila_texto.update(db.fila_load("texto"))
+            fila_call.clear()
+            fila_call.update(db.fila_load("call"))
+            print(f"[fila] restauradas: texto={len(fila_texto)} call={len(fila_call)}", flush=True)
+        except Exception as e:
+            print(f"[fila] erro ao restaurar: {e}", flush=True)
         guild = None
         for g in bot.guilds:
             if config.GUILD_ID and str(g.id) == str(config.GUILD_ID):
