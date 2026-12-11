@@ -6,7 +6,7 @@ on:
     - cron: '37 */5 * * *'
 
 permissions:
-  contents: read
+  contents: write
   actions: write
 
 concurrency:
@@ -20,7 +20,8 @@ jobs:
     env:
       DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
       GUILD_ID: ${{ secrets.GUILD_ID }}
-      DB_PATH: /home/runner/itinder.db
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      DB_PATH: itinder.db
     steps:
       - uses: actions/setup-python@v5
         with:

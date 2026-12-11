@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -33,12 +34,24 @@ def init_db() -> None:
                 procurando TEXT
             )
         """)
-        conn.execute("""
+        conn.execute("""            
             CREATE TABLE IF NOT EXISTS matched_pairs (
                 user_low TEXT NOT NULL,
                 user_high TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (user_low, user_high)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS match_sessions (
+                channel_id TEXT PRIMARY KEY,
+                voice_id TEXT,
+                u1 TEXT NOT NULL,
+                u2 TEXT NOT NULL,
+                tipo TEXT NOT NULL,
+                started_at REAL NOT NULL,
+                duration INTEGER NOT NULL,
+                ended INTEGER NOT NULL DEFAULT 0
             )
         """)
 
@@ -91,4 +104,44 @@ def record_match(user_a: int | str, user_b: int | str) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO matched_pairs (user_low, user_high) VALUES (?, ?)",
             (a, b),
+        )
+
+
+def open_session(channel_id, voice_id, u1, u2, tipo, started_at, duration) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO match_sessions "
+            "(channel_id, voice_id, u1, u2, tipo, started_at, duration, ended) "
+            "VALUES (?,?,?,?,?,?,?,0)",
+            (
+                str(channel_id),
+                str(voice_id) if voice_id else None,
+                str(u1),
+                str(u2),
+                tipo,
+                float(started_at),
+                int(duration),
+            ),
+        )
+
+
+def end_session(channel_id) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE match_sessions SET ended=1 WHERE channel_id=?",
+            (str(channel_id),),
+        )
+
+
+def list_open_sessions() -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM match_sessions WHERE ended=0").fetchall()
+        return [dict(r) for r in rows]
+
+
+def cleanup_sessions(days: int = 7) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "DELETE FROM match_sessions WHERE ended=1 AND started_at < ?",
+            (time.time() - days * 86400,),
         )
