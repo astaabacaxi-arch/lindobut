@@ -1,0 +1,944 @@
+"""
+Tinder Discord Bot - matchmaking estilo Tinder no Discord.
+Painel Components V2 (discord.py 2.6+), filas texto/call, canais privados,
+timer anti-skip, anti-repetição e gambiarra GitHub Actions infinito.
+REMOVIDO (não implementar): denunciar, idioma, bloquear.
+"""
+import asyncio
+import re
+import time
+import discord
+from discord import app_commands, ui
+
+import config
+import db
+
+db.init_db()
+
+intents = discord.Intents.default()
+intents.guilds = True
+intents.guild_messages = True
+intents.voice_states = True
+
+bot = discord.Client(intents=intents)
+tree = app_commands.CommandTree(bot)
+
+fila_texto: set[int] = set()
+fila_call: set[int] = set()
+cooldowns: dict[int, float] = {}
+matches_ativos: dict[int, dict] = {}  # text_channel_id -> info
+fila_lock = asyncio.Lock()
+_last_click: dict[tuple[int, str], float] = {}
+_last_ephemeral: dict[int, dict] = {}
+_ui_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_ui_lock(user_id: int) -> asyncio.Lock:
+    lock = _ui_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ui_locks[user_id] = lock
+    if len(_ui_locks) > 2000:
+        for uid, candidate in list(_ui_locks.items()):
+            if not candidate.locked() and uid != user_id:
+                _ui_locks.pop(uid, None)
+    return lock
+
+
+def _debounce(user_id: int, key: str, window: float = 3.0) -> bool:
+    """Retorna True se o clique deve ser ignorado (muito rápido/repetido)."""
+    now = time.monotonic()
+    k = (user_id, key)
+    last = _last_click.get(k)
+    _last_click[k] = now
+    # limpeza oportunista
+    if len(_last_click) > 2000:
+        cutoff = now - 60
+        for kk, ts in list(_last_click.items()):
+            if ts < cutoff:
+                _last_click.pop(kk, None)
+    if last is not None and (now - last) < window:
+        return True
+    return False
+
+
+async def _silent_ack(interaction: discord.Interaction):
+    """Reconhece a interação sem mostrar mensagem nova.
+
+    IMPORTANTE: em interações de componente, defer() sem thinking
+    aponta para a MENSAGEM DO PAINEL. Nunca chamar
+    delete_original_response() depois disso, senão apaga o painel.
+    """
+    try:
+        if not interaction.response.is_done():
+            # Em discord.py 2.6+, defer() sem thinking em componente envia DEFERRED_UPDATE_MESSAGE.
+            await interaction.response.defer()
+            return
+    except Exception:
+        pass
+    # fallback: thinking=True cria uma NOVA mensagem (type 5), segura para deletar.
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await interaction.delete_original_response()
+        else:
+            msg = await interaction.followup.send("ok", ephemeral=True, wait=True)
+            await msg.delete()
+    except Exception:
+        # último recurso: não responder com delete_original_response() aqui.
+        pass
+
+
+async def _status_exists(entry: dict) -> bool:
+    ix, mid, kind = entry["ix"], entry["mid"], entry["kind"]
+    try:
+        if kind == "original":
+            await ix.fetch_original_response()
+        else:
+            await ix.followup.fetch_message(mid)
+        return True
+    except Exception:
+        return False
+
+
+async def _status_destroy(entry: dict) -> bool:
+    """Apaga a mensagem de status. True somente se ela realmente sumiu."""
+    ix, mid, kind = entry["ix"], entry["mid"], entry["kind"]
+    if kind == "original":
+        # Mensagem criada via response.send_message: só a rota @original alcança
+        # (delete por ID numérico devolve 404 mesmo com a mensagem viva).
+        try:
+            await ix.delete_original_response()
+            return True
+        except discord.NotFound:
+            return True
+        except Exception:
+            pass
+        try:
+            await ix.followup.delete_message(mid)
+            return True
+        except discord.NotFound:
+            return True
+        except Exception:
+            pass
+        return not await _status_exists(entry)
+    # followup: só por ID. NUNCA tocar o @original deste ix — em clique de botão
+    # reconhecido com defer() sem thinking, o @original é a mensagem do PAINEL.
+    try:
+        await ix.followup.delete_message(mid)
+        return True
+    except discord.NotFound:
+        return True
+    except Exception:
+        return not await _status_exists(entry)
+
+
+def _status_components(content: str) -> ui.LayoutView:
+    """Render every queue/status reply as a Components V2 card."""
+    layout = ui.LayoutView(timeout=None)
+    card = ui.Container(accent_color=config.ACCENT_COLOR)
+    card.add_item(ui.TextDisplay(f"### {content or ''}"))
+    layout.add_item(card)
+    return layout
+
+
+EPHEMERAL_TTL = 14
+
+
+async def _delete_ephemeral(entry: dict):
+    try:
+        if entry["kind"] == "original":
+            await entry["ix"].delete_original_response()
+        else:
+            await entry["ix"].followup.delete_message(entry["mid"])
+    except discord.NotFound:
+        pass
+    except Exception as e:
+        print(f"[ui] não foi possível apagar a resposta efêmera: {e}", flush=True)
+
+
+async def _expire_ephemeral(uid: int, entry: dict):
+    await asyncio.sleep(EPHEMERAL_TTL)
+    await _delete_ephemeral(entry)
+    if _last_ephemeral.get(uid) is entry:
+        _last_ephemeral.pop(uid, None)
+
+
+def _schedule_ephemeral_expiry(uid: int, entry: dict):
+    asyncio.create_task(_expire_ephemeral(uid, entry))
+
+
+async def _replace_ephemeral(interaction: discord.Interaction, content: str = None, *, embed=None, view=None, delete_after: int = 14):
+    """Mantém só uma resposta efêmera por usuário; apaga em 14s ou ao substituí-la."""
+    uid = interaction.user.id
+    content = (content or "").rstrip().rstrip(".")
+    status_view = _status_components(str(content or ""))
+    async with _get_ui_lock(uid):
+        previous = _last_ephemeral.get(uid)
+        if previous is not None:
+            await _delete_ephemeral(previous)
+            if _last_ephemeral.get(uid) is previous:
+                _last_ephemeral.pop(uid, None)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(view=status_view, ephemeral=True)
+                msg = await interaction.original_response()
+                kind = "original"
+            else:
+                msg = await interaction.followup.send(view=status_view, ephemeral=True, wait=True)
+                kind = "followup"
+            entry = {"ix": interaction, "mid": msg.id, "kind": kind}
+            _last_ephemeral[uid] = entry
+            _schedule_ephemeral_expiry(uid, entry)
+        except Exception as e:
+            print(f"[ui] falha ao enviar mensagem efêmera: {e}", flush=True)
+
+GENEROS = [
+    "homem",
+    "mulher",
+    "homem trans",
+    "mulher trans",
+    "não-binário",
+    "agênero",
+    "gênero fluido",
+]
+
+SEXUALIDADES = [
+    "hétero",
+    "gay",
+    "lésbica",
+    "bi",
+    "pan",
+    "assexual",
+    "demissexual",
+    "queer",
+    "tô descobrindo",
+]
+
+PROCURANDO = list(GENEROS)
+
+# Mapeamento de preferência -> gêneros aceitos (inclui equivalências respeitosas).
+# "homens" inclui homem cis e homem trans; "mulheres" inclui mulher cis e mulher trans.
+PROCURANDO_MATCH = {
+    "homens": {"homem", "homem trans"},
+    "mulheres": {"mulher", "mulher trans"},
+    "pessoas não-binárias": {"não-binário"},
+    "pessoas agênero": {"agênero"},
+    "pessoas de gênero fluido": {"gênero fluido"},
+    "todo mundo": {"homem", "mulher", "homem trans", "mulher trans", "não-binário", "agênero", "gênero fluido"},
+    # compatibilidade com valores antigos
+    "Todos": {"homem", "mulher", "homem trans", "mulher trans", "não-binário", "agênero", "gênero fluido",
+              "Masculino", "Feminino", "Não-binário"},
+    "Masculino": {"homem", "homem trans", "Masculino"},
+    "Feminino": {"mulher", "mulher trans", "Feminino"},
+    "Não-binário": {"não-binário", "Não-binário"},
+}
+
+FAIXAS_ETARIAS = [
+    ("18-20", 18, 20),
+    ("21-25", 21, 25),
+    ("26-30", 26, 30),
+    ("31-35", 31, 35),
+    ("36-40", 36, 40),
+    ("41-45", 41, 45),
+    ("46-55", 46, 55),
+    ("56+", 56, 120),
+    ("18+ (qualquer)", 18, 120),
+]
+
+
+def sanitize_nome(s: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9À-ÿ ]", "", s or "user").strip()
+    return (s[:20] or "user")
+
+
+def _procurando_lista(valor) -> list[str]:
+    """Aceita string (novo formato csv ou valor antigo) e retorna lista normalizada."""
+    if valor is None:
+        return []
+    if isinstance(valor, list):
+        return [str(v).strip() for v in valor if str(v).strip()]
+    s = str(valor).strip()
+    if not s:
+        return []
+    # suporta csv ("homens,mulheres") e valor único antigo ("Masculino")
+    return [p.strip() for p in s.split(",") if p.strip()]
+
+
+def _genero_aceito_por(preferencias: list[str], genero_alvo: str) -> bool:
+    """True se as preferências incluem o gênero alvo (com mapeamento respeitoso)."""
+    if not preferencias:
+        return False
+    genero_alvo_norm = (genero_alvo or "").strip()
+    for pref in preferencias:
+        pref_norm = pref.strip()
+        if pref_norm == "todo mundo" or pref_norm == "Todos":
+            return True
+        allowed = PROCURANDO_MATCH.get(pref_norm)
+        if allowed is not None:
+            if genero_alvo_norm in allowed:
+                return True
+        else:
+            # fallback: comparação direta (retrocompatibilidade)
+            if pref_norm == genero_alvo_norm:
+                return True
+    return False
+
+
+
+
+def perfil_completo(p: dict | None) -> bool:
+    if not p:
+        return False
+    try:
+        idade = int(p.get("idade"))
+        idade_min = int(p.get("idade_min"))
+        idade_max = int(p.get("idade_max"))
+    except (TypeError, ValueError):
+        return False
+    if not (14 <= idade <= 30 and 14 <= idade_min <= idade_max <= 30):
+        return False
+    if not _normaliza_genero(p.get("genero")):
+        return False
+    return bool(_normaliza_procurando_lista(p.get("procurando")))
+
+
+def compativel(a: dict, b: dict) -> bool:
+    try:
+        if not (int(a["idade_min"]) <= int(b["idade"]) <= int(a["idade_max"])):
+            return False
+        if not (int(b["idade_min"]) <= int(a["idade"]) <= int(b["idade_max"])):
+            return False
+    except Exception:
+        return False
+
+    a_proc = _procurando_lista(a.get("procurando"))
+    b_proc = _procurando_lista(b.get("procurando"))
+    a_genero = a.get("genero")
+    b_genero = b.get("genero")
+
+    # compatibilidade mútua: A quer conhecer o gênero de B e B quer conhecer o gênero de A.
+    if not _genero_aceito_por(a_proc, b_genero):
+        return False
+    if not _genero_aceito_por(b_proc, a_genero):
+        return False
+    return True
+
+
+def perfil_texto(p: dict) -> str:
+    faixa = _faixa_label(p.get("idade_min"), p.get("idade_max"))
+    nome = (p.get("nome") or "").strip()
+    titulo = f"**{nome}**, {p.get('idade','?')} anos" if nome else f"**{p.get('idade','?')} anos**"
+    proc = ", ".join(_normaliza_procurando_lista(p.get("procurando"))) or "-"
+    genero = _normaliza_genero(p.get("genero")) or "-"
+    return (
+        f"{titulo}\n"
+        f"gênero: {genero}\n"
+        f"procura: {proc} (faixa {faixa})"
+    )
+
+
+def _faixa_label(idade_min, idade_max) -> str:
+    try:
+        mn, mx = int(idade_min), int(idade_max)
+    except Exception:
+        return "-"
+    for label, a, b in FAIXAS_ETARIAS:
+        if (a, b) == (mn, mx):
+            return label
+    return f"{mn}-{mx}"
+
+
+def _faixa_value(idade_min, idade_max) -> str | None:
+    try:
+        mn, mx = int(idade_min), int(idade_max)
+    except Exception:
+        return None
+    for label, a, b in FAIXAS_ETARIAS:
+        if (a, b) == (mn, mx):
+            return label
+    return "__custom__"
+
+
+def usuario_em_match(uid: int) -> int | None:
+    """Retorna o channel_id do match ativo do usuário, se houver."""
+    for ch_id, info in matches_ativos.items():
+        if uid in (info.get("u1"), info.get("u2")):
+            return ch_id
+    return None
+
+
+# ---------- perfil (1 formulário) ----------
+# faixas antigas (compat de exibição para perfis já salvos)
+FAIXAS = [
+    ("14-17", 14, 17),
+    ("18-20", 18, 20),
+    ("18-24", 18, 24),
+    ("21-25", 21, 25),
+    ("25-30+", 25, 99),
+    ("18-30+", 18, 99),
+    ("14+ (qualquer)", 14, 99),
+]
+
+FAIXAS_ETARIAS = [
+    ("18-20", 18, 20),
+    ("21-25", 21, 25),
+    ("26-30", 26, 30),
+    ("31-35", 31, 35),
+    ("36-40", 36, 40),
+    ("41-45", 41, 45),
+    ("46-55", 46, 55),
+    ("56+", 56, 120),
+    ("18+ (qualquer)", 18, 120),
+]
+
+_GENERO_OLD = {
+    "Masculino": "homem",
+    "Feminino": "mulher",
+    "Não-binário": "não-binário",
+}
+_SEX_OLD = {
+    "Hétero": "hétero",
+    "Gay": "gay",
+    "Lésbica": "lésbica",
+    "Bissexual": "bi",
+    "Pansexual": "pan",
+    "Assexual": "assexual",
+    "Demissexual": "demissexual",
+    "Questionando": "tô descobrindo",
+    "Queer": "queer",
+}
+_PROC_OLD = {
+    "Todos": "todo mundo",
+    "Masculino": "homens",
+    "Feminino": "mulheres",
+    "Não-binário": "pessoas não-binárias",
+}
+
+
+def _normaliza_genero(v):
+    v = (v or "").strip()
+    return _GENERO_OLD.get(v, v)
+
+
+def _normaliza_sex(v):
+    v = (v or "").strip()
+    return _SEX_OLD.get(v, v)
+
+
+def _normaliza_procurando_lista(valor):
+    vals = _procurando_lista(valor)
+    out = []
+    for v in vals:
+        out.append(_PROC_OLD.get(v, v))
+    seen = set()
+    res = []
+    for v in out:
+        if v not in seen:
+            seen.add(v)
+            res.append(v)
+    return res
+
+
+def _faixa_label(idade_min, idade_max) -> str:
+    try:
+        mn, mx = int(idade_min), int(idade_max)
+    except Exception:
+        return "-"
+    for label, a, b in FAIXAS:
+        if (a, b) == (mn, mx):
+            return label
+    for label, a, b in FAIXAS_ETARIAS:
+        if (a, b) == (mn, mx):
+            return label
+    if mx >= 99:
+        return f"{mn}+"
+    return f"{mn}-{mx}"
+
+
+def _age_select_options(default_value, *, min_age=14, max_age=30):
+    """Opções de idade (rolável)."""
+    opts = []
+    try:
+        dv = int(default_value) if default_value not in (None, "", 0) else None
+    except (TypeError, ValueError):
+        dv = None
+    for i in range(min_age, max_age + 1):
+        opts.append(discord.SelectOption(label=str(i), value=str(i), default=(dv == i)))
+    return opts
+
+
+class PerfilModal(ui.Modal, title="seu perfil"):
+    def __init__(self, user_id: int):
+        super().__init__()
+        p = db.get_profile(user_id) or {}
+
+        # 1) gênero
+        genero_atual = _normaliza_genero(p.get("genero"))
+        genero_opts = [
+            discord.SelectOption(label=g, value=g, default=(genero_atual == g))
+            for g in GENEROS
+        ]
+        self.genero = ui.Select(
+            placeholder="toque pra selecionar",
+            options=genero_opts,
+            min_values=1,
+            max_values=1,
+            required=True,
+        )
+        self.add_item(ui.Label(text="seu gênero", component=self.genero))
+
+        # 2) quem procura: pode marcar vários gêneros, mas pelo menos um é obrigatório.
+        procurando_atual = _normaliza_procurando_lista(p.get("procurando"))
+        procurando_opts = [
+            discord.SelectOption(label=g, value=g, default=(g in procurando_atual))
+            for g in GENEROS
+        ]
+        self.procurando = ui.Select(
+            placeholder="selecione quem você procura",
+            options=procurando_opts,
+            min_values=1,
+            max_values=len(GENEROS),
+            required=True,
+        )
+        self.add_item(ui.Label(text="quem você procura", component=self.procurando))
+
+        # 3) sua idade
+        self.idade = ui.Select(
+            placeholder="toque pra selecionar",
+            options=_age_select_options(p.get("idade"), min_age=14, max_age=30),
+            min_values=1,
+            max_values=1,
+            required=True,
+        )
+        self.add_item(ui.Label(text="sua idade", component=self.idade))
+
+        # 4) idade mínima
+        self.idade_min = ui.Select(
+            placeholder="toque pra selecionar",
+            options=_age_select_options(p.get("idade_min"), min_age=14, max_age=30),
+            min_values=1,
+            max_values=1,
+            required=True,
+        )
+        self.add_item(ui.Label(text="idade mínima (do match)", component=self.idade_min))
+
+        # 5) idade máxima
+        self.idade_max = ui.Select(
+            placeholder="toque pra selecionar",
+            options=_age_select_options(p.get("idade_max"), min_age=14, max_age=30),
+            min_values=1,
+            max_values=1,
+            required=True,
+        )
+        self.add_item(ui.Label(text="idade máxima (do match)", component=self.idade_max))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            idade = int(self.idade.values[0])
+            idade_min = int(self.idade_min.values[0])
+            idade_max = int(self.idade_max.values[0])
+        except (ValueError, IndexError):
+            await _replace_ephemeral(interaction, "algo deu errado. tenta de novo.", delete_after=8)
+            return
+
+        if idade < 14 or idade > 30:
+            await _replace_ephemeral(interaction, "sua idade precisa ser entre 14 e 30.", delete_after=8)
+            return
+        if idade_min < 14 or idade_max > 30:
+            await _replace_ephemeral(interaction, "a faixa de idade precisa ser entre 14 e 30.", delete_after=8)
+            return
+        if idade_min > idade_max:
+            await _replace_ephemeral(interaction, "a idade mínima não pode ser maior que a máxima.", delete_after=8)
+            return
+
+        genero = self.genero.values[0]
+        procurando = ",".join(self.procurando.values)
+
+        db.save_profile(
+            interaction.user.id,
+            idade=idade,
+            idade_min=idade_min,
+            idade_max=idade_max,
+            genero=genero,
+            procurando=procurando,
+        )
+
+        await _replace_ephemeral(
+            interaction,
+            "perfil pronto. agora é só entrar na fila.",
+            delete_after=10,
+        )
+
+
+# ---------- painel principal (Components V2) ----------
+class PainelRow1(ui.ActionRow):
+    @ui.button(
+        label="💬 fila de texto",
+        custom_id="btn_fila_texto",
+        style=discord.ButtonStyle.success,
+    )
+    async def fila_texto_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if _debounce(interaction.user.id, "fila_texto"):
+            await _silent_ack(interaction)
+            return
+        await toggle_fila(interaction, "texto")
+
+    @ui.button(
+        label="🎧 fila de call",
+        custom_id="btn_fila_call",
+        style=discord.ButtonStyle.success,
+    )
+    async def fila_call_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if _debounce(interaction.user.id, "fila_call"):
+            await _silent_ack(interaction)
+            return
+        await toggle_fila(interaction, "call")
+
+
+class PainelRow2(ui.ActionRow):
+    @ui.button(
+        label="⚙️ editar perfil",
+        custom_id="btn_perfil",
+        style=discord.ButtonStyle.primary,
+    )
+    async def perfil_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if _debounce(interaction.user.id, "perfil"):
+            await _silent_ack(interaction)
+            return
+        try:
+            await interaction.response.send_modal(PerfilModal(interaction.user.id))
+        except Exception as e:
+            print(f"[perfil] erro ao abrir modal: {e}", flush=True)
+            try:
+                if not interaction.response.is_done():
+                    await _replace_ephemeral(interaction, "não consegui abrir o perfil agora. tenta de novo.", delete_after=8)
+            except Exception:
+                pass
+
+    @ui.button(
+        label="🚪 sair das filas",
+        custom_id="btn_sair",
+        style=discord.ButtonStyle.danger,
+    )
+    async def sair_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if _debounce(interaction.user.id, "sair"):
+            await _silent_ack(interaction)
+            return
+        async with fila_lock:
+            estava_texto = interaction.user.id in fila_texto
+            estava_call = interaction.user.id in fila_call
+            fila_texto.discard(interaction.user.id)
+            fila_call.discard(interaction.user.id)
+
+        if estava_texto or estava_call:
+            partes = []
+            if estava_texto:
+                partes.append("texto")
+            if estava_call:
+                partes.append("call")
+            await _replace_ephemeral(
+                interaction,
+                f"você saiu da fila de {' e '.join(partes)}.",
+                delete_after=8,
+            )
+        else:
+            await _replace_ephemeral(
+                interaction,
+                "você não tava em nenhuma fila.",
+                delete_after=6,
+            )
+
+
+class PainelView(ui.LayoutView):
+    def __init__(self):
+        super().__init__(timeout=None)
+        container = ui.Container(accent_color=config.ACCENT_COLOR)
+        container.add_item(
+            ui.TextDisplay(
+                "## **Seja bem-vindo ao iTinder**\nEstá se sentindo carente? Entre na fila e encontre alguém para conversar"
+            )
+        )
+        container.add_item(PainelRow1())
+        container.add_item(PainelRow2())
+        self.add_item(container)
+
+
+# ---------- Lógica de fila/match ----------
+async def toggle_fila(interaction: discord.Interaction, tipo: str):
+    """Alterna a participação na fila do tipo pedido (texto/call)."""
+    uid = interaction.user.id
+    fila = fila_texto if tipo == "texto" else fila_call
+    nome_fila = "texto" if tipo == "texto" else "call"
+
+    match_info = None  # (outro_member, p_self, p_outro)
+
+    async with fila_lock:
+        # Bloqueia quem já está em um match ativo.
+        canal_match = usuario_em_match(uid)
+        if canal_match is not None:
+            await _replace_ephemeral(
+                interaction,
+                "você já tá em um match. encerra lá antes de entrar na fila.",
+                delete_after=10,
+            )
+            return
+
+        # Toggle: se já está na fila, sai só dessa fila.
+        if uid in fila:
+            fila.discard(uid)
+            await _replace_ephemeral(
+                interaction,
+                f"você saiu da fila de **{nome_fila}**.",
+                delete_after=8,
+            )
+            return
+
+        # Entrando na fila: checa cooldown e perfil.
+        agora = asyncio.get_event_loop().time()
+        restante = cooldowns.get(uid, 0) - agora
+        if restante > 0:
+            segundos = int(restante) + 1
+            await _replace_ephemeral(
+                interaction,
+                f"espera {segundos}s pra entrar de novo.",
+                delete_after=8,
+            )
+            return
+
+        p = db.get_profile(uid)
+        if not perfil_completo(p):
+            await _replace_ephemeral(
+                interaction,
+                "configure seu perfil antes de continuar.",
+                delete_after=12,
+            )
+            return
+
+        # Procura alguém compatível na mesma fila.
+        for outro_id in list(fila):
+            if outro_id == uid:
+                continue
+            if usuario_em_match(outro_id) is not None:
+                # Defesa: não casa com quem já está em match ativo.
+                fila.discard(outro_id)
+                continue
+            outro_p = db.get_profile(outro_id)
+            if not outro_p or not perfil_completo(outro_p):
+                continue
+            if not compativel(p, outro_p):
+                continue
+            if db.has_matched(uid, outro_id):
+                continue
+
+            # MATCH encontrado: resolve o membro e reserva.
+            outro = interaction.guild.get_member(outro_id) if interaction.guild else None
+            if outro is None and interaction.guild is not None:
+                try:
+                    outro = await interaction.guild.fetch_member(outro_id)
+                except Exception:
+                    outro = None
+            if outro is None:
+                fila.discard(outro_id)
+                continue
+
+            # Remove ambos das duas filas para evitar dois matches simultâneos.
+            fila_texto.discard(uid)
+            fila_call.discard(uid)
+            fila_texto.discard(outro_id)
+            fila_call.discard(outro_id)
+            db.record_match(uid, outro_id)
+            match_info = (outro, p, outro_p)
+            break
+
+        if match_info is None:
+            # Ninguém compatível agora: entra (ou permanece) na fila.
+            fila.add(uid)
+            pos = len(fila)
+            nas_duas = (uid in fila_texto) and (uid in fila_call)
+            extra = " você também tá na outra fila." if nas_duas else ""
+            await _replace_ephemeral(
+                interaction,
+                f"você entrou na fila de **{nome_fila}**. ({pos} na fila){extra}",
+                delete_after=10,
+            )
+            return
+
+    # Fora do lock: cria o match (chamadas de API podem demorar).
+    outro, p, outro_p = match_info
+    nome_outro = (outro_p.get("nome") or getattr(outro, "display_name", "alguém")).strip()
+    await _replace_ephemeral(
+        interaction,
+        f"match com **{nome_outro}**. abre o canal privado.",
+        delete_after=15,
+    )
+    try:
+        await criar_match(interaction.guild, interaction.user, outro, p, outro_p, tipo)
+    except Exception as e:
+        print(f"[match] erro ao criar match: {e}", flush=True)
+        try:
+            await _replace_ephemeral(
+                interaction,
+                "deu erro ao criar o canal do match. tenta de novo.",
+                delete_after=15,
+            )
+        except Exception:
+            pass
+
+
+async def criar_match(
+    guild: discord.Guild,
+    u1: discord.Member,
+    u2: discord.Member,
+    p1: dict,
+    p2: dict,
+    tipo: str,
+):
+    categoria = discord.utils.get(guild.categories, name="💞 Matches Ativos")
+    if categoria is None:
+        categoria = await guild.create_category("💞 Matches Ativos")
+
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        u1: discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True),
+        u2: discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True),
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            manage_channels=True,
+            move_members=True,
+        ),
+    }
+    n1 = (p1.get("nome") or getattr(u1, "display_name", "user")).strip()
+    n2 = (p2.get("nome") or getattr(u2, "display_name", "user")).strip()
+    nome_canal = (
+        f"{sanitize_nome(n1)} & {sanitize_nome(n2)}"
+        .lower()
+        .replace(" ", "-")[:90]
+    )
+
+    canal_texto = await guild.create_text_channel(
+        nome_canal,
+        category=categoria,
+        overwrites=overwrites,
+        topic=f"Match {n1} & {n2}",
+    )
+
+    canal_voz = None
+    if tipo == "call":
+        canal_voz = await guild.create_voice_channel(
+            nome_canal,
+            category=categoria,
+            overwrites=overwrites,
+        )
+        for u in (u1, u2):
+            if u.voice and u.voice.channel:
+                try:
+                    await u.move_to(canal_voz)
+                except discord.Forbidden:
+                    pass
+                except Exception:
+                    pass
+
+    matches_ativos[canal_texto.id] = {
+        "u1": u1.id,
+        "u2": u2.id,
+        "voz": canal_voz.id if canal_voz else None,
+    }
+
+    timer_min = max(1, config.MATCH_TIMER_SECONDS // 60)
+    embed = discord.Embed(
+        title="💞 Match encontrado",
+        description=f"Vocês deram match. Este canal fica aberto por **{timer_min} min**",
+        color=config.ACCENT_COLOR_2,
+    )
+    embed.add_field(name="Perfil 1", value=perfil_texto(p1)[:1024], inline=False)
+    embed.add_field(name="Perfil 2", value=perfil_texto(p2)[:1024], inline=False)
+    await canal_texto.send(
+        content=f"{u1.mention} {u2.mention}",
+        embed=embed,
+        view=EncerrarView(),
+    )
+    asyncio.create_task(timer_match(canal_texto, canal_voz))
+
+
+async def timer_match(canal_texto: discord.TextChannel, canal_voz):
+    await asyncio.sleep(config.MATCH_TIMER_SECONDS)
+    try:
+        await canal_texto.send("tempo acabou. encerrando o chat.")
+    except Exception:
+        pass
+    await asyncio.sleep(3)
+    await encerrar_match(canal_texto, motivo="tempo acabou", ja_avisou=True)
+
+
+async def encerrar_match(canal, motivo="encerrada", ja_avisou=False):
+    if canal is None:
+        return
+    info = matches_ativos.pop(getattr(canal, "id", None), None)
+    if info:
+        agora = asyncio.get_event_loop().time()
+        for uid in (info.get("u1"), info.get("u2")):
+            if uid:
+                cooldowns[uid] = agora + config.COOLDOWN_SECONDS
+
+    if not ja_avisou:
+        try:
+            await canal.send(f"conversa {motivo}. apagando o canal em instantes.")
+            await asyncio.sleep(2)
+        except Exception:
+            pass
+
+    # Deleta canal de voz primeiro.
+    if info and info.get("voz"):
+        voz = canal.guild.get_channel(info["voz"]) if getattr(canal, "guild", None) else None
+        if voz:
+            try:
+                await voz.delete()
+            except Exception:
+                pass
+
+    try:
+        await canal.delete()
+    except Exception:
+        pass
+
+
+# ---------- Match: embed normal e botão tradicional de encerramento ----------
+class EncerrarView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="encerrar conversa", custom_id="btn_encerrar", style=discord.ButtonStyle.danger)
+    async def encerrar(self, interaction: discord.Interaction, button: ui.Button):
+        if _debounce(interaction.user.id, "encerrar", window=3.0):
+            await _silent_ack(interaction)
+            return
+        await _replace_ephemeral(interaction, "encerrando...", delete_after=5)
+        await encerrar_match(interaction.channel, motivo="encerrada por alguém do match")
+
+
+@bot.event
+async def on_ready():
+    print(f"🔥 {bot.user} online! Servidores: {len(bot.guilds)}", flush=True)
+    bot.add_view(PainelView())
+    bot.add_view(EncerrarView())
+    try:
+        # Sincroniza a árvore vazia para remover o antigo slash /setup.
+        await tree.sync()
+        if config.GUILD_ID:
+            guild_obj = discord.Object(id=int(config.GUILD_ID))
+            tree.copy_global_to(guild=guild_obj)
+            synced = await tree.sync(guild=guild_obj)
+            print(f"Comandos sincronizados no guild {config.GUILD_ID}: {len(synced)}", flush=True)
+        else:
+            print("Comandos globais sincronizados: 0", flush=True)
+    except Exception as e:
+        print(f"[sync] erro: {e}", flush=True)
+
+
+
+if __name__ == "__main__":
+    if not config.DISCORD_TOKEN:
+        raise SystemExit("DISCORD_TOKEN não definido!")
+    bot.run(config.DISCORD_TOKEN)
