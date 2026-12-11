@@ -331,17 +331,11 @@ def perfil_texto(p: dict) -> str:
 
 
 def perfil_bonito(p: dict) -> str:
-    """Texto de perfil bonito para o embed do match."""
-    nome = (p.get("nome") or "").strip() or "desconhecido"
+    """Texto de perfil bonito para o embed do match (sem 'procura')."""
+    nome = (p.get("nome") or "").strip() or "usuário"
     idade = p.get("idade", "?")
     genero = _normaliza_genero(p.get("genero")) or "-"
-    proc = ", ".join(_normaliza_procurando_lista(p.get("procurando"))) or "-"
-    faixa = _faixa_label(p.get("idade_min"), p.get("idade_max"))
-    return (
-        f"**{nome}**, {idade} anos\n"
-        f"{genero}\n"
-        f"procura: {proc} ({faixa})"
-    )
+    return f"**{nome}**, {idade} anos\n{genero}"
 
 
 def _faixa_label(idade_min, idade_max) -> str:
@@ -760,12 +754,9 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
         if match_info is None:
             # Ninguém compatível agora: entra (ou permanece) na fila.
             fila.add(uid)
-            pos = len(fila)
-            nas_duas = (uid in fila_texto) and (uid in fila_call)
-            extra = " você também tá na outra fila." if nas_duas else ""
             await _replace_ephemeral(
                 interaction,
-                f"você entrou na fila de **{nome_fila}**. ({pos} na fila){extra}",
+                f"você entrou na fila de **{nome_fila}**.",
                 delete_after=10,
             )
             return
@@ -807,6 +798,14 @@ async def criar_match(
     n1 = (p1.get("nome") or getattr(u1, "display_name", "user")).strip()
     n2 = (p2.get("nome") or getattr(u2, "display_name", "user")).strip()
     base_nome = f"{sanitize_nome(n1)} ᰔ {sanitize_nome(n2)}"
+
+    # Preenche o nome do perfil com o display_name do Discord (evita "desconhecido").
+    p1 = dict(p1) if p1 else {}
+    p2 = dict(p2) if p2 else {}
+    if not (p1.get("nome") or "").strip():
+        p1["nome"] = getattr(u1, "display_name", "") or "usuário"
+    if not (p2.get("nome") or "").strip():
+        p2["nome"] = getattr(u2, "display_name", "") or "usuário"
 
     # @everyone escondido; os dois só enxergam. Texto: escrevem. Call: só falam no voice.
     if tipo == "call":
@@ -899,16 +898,16 @@ async def criar_match(
 
     timer_min = max(1, duracao // 60)
     embed = discord.Embed(
-        title="💞 Vocês deram match!",
+        title="Vocês deram match!",
         description=(
             f"{u1.mention} e {u2.mention} se conectaram.\n"
             f"Vocês têm **{timer_min} {'minuto' if timer_min == 1 else 'minutos'}** "
             f"para {'conversar' if tipo == 'texto' else 'conversar no call'}."
         ),
-        color=config.ACCENT_COLOR_2,
+        color=config.ACCENT_COLOR,
     )
-    embed.add_field(name=f"👤 {n1}", value=perfil_bonito(p1)[:1024], inline=False)
-    embed.add_field(name=f"👤 {n2}", value=perfil_bonito(p2)[:1024], inline=False)
+    embed.add_field(name=n1, value=perfil_bonito(p1)[:1024], inline=False)
+    embed.add_field(name=n2, value=perfil_bonito(p2)[:1024], inline=False)
     embed.set_footer(text="Clique em 'encerrar conversa' para sair quando quiser.")
     await canal_texto.send(
         content=f"{u1.mention} {u2.mention} vocês deram match",
@@ -955,12 +954,12 @@ async def timer_match(canal_texto: discord.TextChannel):
         # fase 2: aviso de ~1 minuto com botão de continuar
         info["confirmacoes"] = set()
         aviso = discord.Embed(
-            title="⏰ Falta 1 minuto!",
+            title="Falta 1 minuto!",
             description=(
                 "A conversa vai acabar em **1 minuto**.\n"
                 "Cliquem em **continuar conversando** para estender."
             ),
-            color=config.ACCENT_COLOR_2,
+            color=config.ACCENT_COLOR,
         )
         aviso_msg = None
         try:
@@ -986,7 +985,7 @@ async def timer_match(canal_texto: discord.TextChannel):
             await canal_texto.send(
                 content=_mencoes(),
                 embed=discord.Embed(
-                    title="✅ Conversa estendida!",
+                    title="Conversa estendida!",
                     description="Os dois confirmaram. O tempo recomeçou.",
                     color=config.ACCENT_COLOR,
                 ),
@@ -1186,6 +1185,15 @@ class EncerrarView(ui.View):
     async def encerrar(self, interaction: discord.Interaction, button: ui.Button):
         if _debounce(interaction.user.id, "encerrar", window=3.0):
             await _silent_ack(interaction)
+            return
+        ch = interaction.channel
+        info = matches_ativos.get(getattr(ch, "id", None))
+        if info and (time.time() - info.get("started_at", 0)) < 30:
+            await _replace_ephemeral(
+                interaction,
+                "você só pode encerrar a conversa depois de 30 segundos.",
+                delete_after=8,
+            )
             return
         await _replace_ephemeral(interaction, "encerrando...", delete_after=5)
         await encerrar_match(interaction.channel, motivo="encerrada por alguém do match")
