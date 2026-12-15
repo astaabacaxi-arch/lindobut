@@ -2,6 +2,9 @@ import os
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 GUILD_ID = os.getenv("GUILD_ID", "")
+# Servidor "casa" do bot: aqui o filtro vale no servidor inteiro.
+# Nos demais servidores, o filtro só atua nos canais privados de match.
+HOME_GUILD_ID = int(os.getenv("HOME_GUILD_ID", "1580306188665622793"))
 ACCENT_COLOR = 0xFFA9E0
 ACCENT_COLOR_2 = 0xFF2D55
 MATCH_TIMER_TEXTO = int(os.getenv("MATCH_TIMER_TEXTO", "1500"))  # 25 min

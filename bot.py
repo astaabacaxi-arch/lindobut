@@ -626,6 +626,56 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             pass
 
 
+def _ow(**kwargs) -> discord.PermissionOverwrite:
+    """Monta um PermissionOverwrite ignorando permissões que não existam
+    na versão instalada do discord.py (à prova de futuro)."""
+    ow = discord.PermissionOverwrite()
+    for nome, valor in kwargs.items():
+        try:
+            setattr(ow, nome, valor)
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return ow
+
+
+def _perms_participante(tipo: str) -> discord.PermissionOverwrite:
+    """Permissões FIXAS dos dois participantes num canal privado de match.
+
+    Base copiada do @everyone do servidor casa: a pessoa conversa, manda
+    mensagem de voz e figurinha — e nada que possa bagunçar o servidor
+    onde o canal foi criado (sem anexos, tópicos, enquetes, TTS, menção
+    @everyone, vídeo, soundboard etc.). Igual em qualquer servidor.
+    """
+    return _ow(
+        view_channel=True,
+        # --- texto ---
+        send_messages=(tipo != "call"),  # na call, o texto é só leitura
+        read_message_history=True,
+        send_voice_messages=True,        # áudio liberado
+        embed_links=True,                # (links são apagados pelo filtro)
+        attach_files=False,
+        add_reactions=True,              # reagir com ❤️ faz parte da vibe
+        send_tts_messages=False,
+        create_public_threads=False,
+        create_private_threads=False,
+        send_messages_in_threads=False,
+        create_polls=False,
+        mention_everyone=False,
+        use_external_emojis=False,
+        use_external_stickers=False,
+        use_application_commands=False,
+        # --- voz ---
+        connect=True,
+        speak=True,
+        use_voice_activation=True,
+        stream=False,
+        priority_speaker=False,
+        use_soundboard=False,
+        use_external_sounds=False,
+        use_embedded_activities=False,
+    )
+
+
 async def criar_match(
     guild: discord.Guild,
     u1: discord.Member,
@@ -647,14 +697,8 @@ async def criar_match(
         p2["nome"] = getattr(u2, "display_name", "") or "usuário"
 
     # @everyone escondido; os dois só enxergam. Texto: escrevem. Call: só falam no voice.
-    if tipo == "call":
-        user_perms = discord.PermissionOverwrite(
-            view_channel=True, connect=True, speak=True, send_messages=False
-        )
-    else:
-        user_perms = discord.PermissionOverwrite(
-            view_channel=True, send_messages=True, connect=True, speak=True
-        )
+    # Permissões fixas: o canal de match se comporta igual em qualquer servidor.
+    user_perms = _perms_participante(tipo)
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
         u1: user_perms,
@@ -923,11 +967,12 @@ async def _persist_db_task():
         await _persist_now()
 
 
-async def restaurar_matches(guild: discord.Guild):
-    # 1) reanexa sessoes abertas do banco
+async def restaurar_matches():
+    """Restaura matchs do banco e limpa canais órfãos em TODOS os servidores."""
+    # 1) reanexa sessoes abertas do banco (o canal pode estar em qualquer servidor)
     for s in db.list_open_sessions():
         cid = int(s["channel_id"])
-        ch = guild.get_channel(cid)
+        ch = bot.get_channel(cid)
         if ch is None:
             try:
                 db.end_session(cid)
@@ -945,29 +990,33 @@ async def restaurar_matches(guild: discord.Guild):
             "tick": asyncio.Event(),
         }
         asyncio.create_task(timer_match(ch))
-    # 2) fecha canais orfaos de match (sem sessao ativa)
+    # 2) fecha canais orfaos de match (sem sessao ativa) em cada servidor
     ativos_voz = {info.get("voz") for info in matches_ativos.values()}
-    for ch in list(guild.text_channels):
-        if ch.id in matches_ativos:
-            continue
-        if not (ch.topic or "").startswith("Match "):
-            continue
-        for v in list(guild.voice_channels):
-            if v.name == ch.name and v.id not in ativos_voz:
+    for guild in list(bot.guilds):
+        try:
+            for ch in list(guild.text_channels):
+                if ch.id in matches_ativos:
+                    continue
+                if not (ch.topic or "").startswith("Match "):
+                    continue
+                for v in list(guild.voice_channels):
+                    if v.name == ch.name and v.id not in ativos_voz:
+                        try:
+                            await v.delete()
+                        except Exception:
+                            pass
                 try:
-                    await v.delete()
+                    await ch.delete()
                 except Exception:
                     pass
-        try:
-            await ch.delete()
-        except Exception:
-            pass
-    for v in list(guild.voice_channels):
-        if "ᰔ" in v.name and v.id not in ativos_voz:
-            try:
-                await v.delete()
-            except Exception:
-                pass
+            for v in list(guild.voice_channels):
+                if "ᰔ" in v.name and v.id not in ativos_voz:
+                    try:
+                        await v.delete()
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"[restore] erro limpando {guild.name} ({guild.id}): {e}", flush=True)
 
 
 # ---------- Match: card Components V2 (padrao do painel) ----------
@@ -1111,10 +1160,32 @@ def violacoes_filtro(conteudo: str) -> list:
     return motivos
 
 
+def _canal_de_match(channel) -> bool:
+    """True se o canal é um canal privado de match (texto ou call) criado pelo bot."""
+    cid = getattr(channel, "id", None)
+    if cid in matches_ativos:
+        return True
+    for info in matches_ativos.values():
+        if info.get("voz") == cid:
+            return True
+    # fallback pós-restart: canais de texto de match têm topic "Match ..."
+    if (getattr(channel, "topic", None) or "").startswith("Match "):
+        return True
+    # fallback pós-restart: calls de match têm o separador ᰔ no nome
+    if isinstance(channel, discord.VoiceChannel) and "ᰔ" in (channel.name or ""):
+        return True
+    return False
+
+
 @bot.event
 async def on_message(message: discord.Message):
-    # bots são isentos; limite vale pra gente em qualquer canal do servidor
+    # bots são isentos
     if message.author.bot or message.guild is None:
+        return
+    # No servidor "casa" o filtro vale no servidor inteiro.
+    # Em qualquer outro servidor, só atua nos canais privados de match,
+    # pra não interferir na mecânica/regras do servidor alheio.
+    if message.guild.id != config.HOME_GUILD_ID and not _canal_de_match(message.channel):
         return
     motivos = violacoes_filtro(message.content or "")
     if motivos:
@@ -1123,6 +1194,105 @@ async def on_message(message: discord.Message):
             print(f"[filtro] {','.join(motivos)} apagado: {message.author} em #{message.channel}", flush=True)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
+
+
+PAINEL_TOPIC = "Painel iTinder"
+
+
+@bot.event
+async def on_guild_join(guild: discord.Guild):
+    """Ao ser adicionado num servidor novo, cria o canal do painel:
+    todo mundo visualiza, mas ninguém escreve/reage/cria tópico — só o bot.
+    Nenhum outro canal do servidor é tocado."""
+    if guild.id == config.HOME_GUILD_ID:
+        return  # no servidor casa o painel já existe
+    # evita duplicar se o bot sair e voltar
+    for ch in guild.text_channels:
+        if (ch.topic or "").startswith(PAINEL_TOPIC):
+            return
+    overwrites = {
+        guild.default_role: _ow(
+            view_channel=True,
+            send_messages=False,
+            add_reactions=False,
+            attach_files=False,
+            send_tts_messages=False,
+            send_voice_messages=False,
+            create_public_threads=False,
+            create_private_threads=False,
+            send_messages_in_threads=False,
+            create_polls=False,
+        ),
+        guild.me: _ow(
+            view_channel=True,
+            send_messages=True,
+            embed_links=True,
+            attach_files=True,
+            read_message_history=True,
+            manage_channels=True,
+            manage_messages=True,
+        ),
+    }
+    try:
+        canal = await guild.create_text_channel(
+            "ᰔ",
+            overwrites=overwrites,
+            topic=PAINEL_TOPIC + " — clique nos botões para entrar na fila",
+        )
+        await canal.send(view=PainelView())
+        print(f"[join] painel criado em {guild.name} ({guild.id})", flush=True)
+    except discord.Forbidden:
+        print(f"[join] sem permissão pra criar o canal do painel em {guild.name} ({guild.id})", flush=True)
+    except Exception as e:
+        print(f"[join] erro ao criar painel em {guild.name}: {e}", flush=True)
+
+
+# ---------- painel imortal: se apagarem, o bot reposta sozinho ----------
+_painel_pendente: set = set()  # canais com reenvio em andamento (anti-flood)
+
+
+def _canal_do_painel(channel) -> bool:
+    return isinstance(channel, discord.TextChannel) and (channel.topic or "").startswith(PAINEL_TOPIC)
+
+
+async def _garantir_painel(canal: discord.TextChannel, delay: float = 0.0):
+    """Garante que o painel exista no canal; se tiver sumido, reenvia.
+    Vários deletes seguidos geram UM reenvio só (trava por canal)."""
+    if canal.id in _painel_pendente:
+        return
+    _painel_pendente.add(canal.id)
+    try:
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            async for msg in canal.history(limit=25):
+                if bot.user and msg.author.id == bot.user.id and msg.components:
+                    return  # painel ainda está lá, nada a fazer
+        except discord.Forbidden:
+            pass  # sem ver histórico: manda mesmo assim (pior caso, ADM apaga o extra)
+        await canal.send(view=PainelView())
+        print(f"[painel] reenviado em {canal.guild.name} #{canal.name}", flush=True)
+    except discord.Forbidden:
+        print(f"[painel] sem permissão pra reenviar em {canal.guild.name}", flush=True)
+    except Exception as e:
+        print(f"[painel] erro ao garantir painel: {e}", flush=True)
+    finally:
+        _painel_pendente.discard(canal.id)
+
+
+@bot.event
+async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
+    # raw = funciona mesmo pra mensagens fora do cache (ex.: pós-reinício)
+    canal = bot.get_channel(payload.channel_id)
+    if _canal_do_painel(canal):
+        asyncio.create_task(_garantir_painel(canal, delay=5.0))
+
+
+@bot.event
+async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent):
+    canal = bot.get_channel(payload.channel_id)
+    if _canal_do_painel(canal):
+        asyncio.create_task(_garantir_painel(canal, delay=5.0))
 
 
 @bot.event
@@ -1156,18 +1326,15 @@ async def on_ready():
             print(f"[fila] restauradas: texto={len(fila_texto)} call={len(fila_call)}", flush=True)
         except Exception as e:
             print(f"[fila] erro ao restaurar: {e}", flush=True)
-        guild = None
+        try:
+            await restaurar_matches()
+        except Exception as e:
+            print(f"[restore] erro: {e}", flush=True)
+        # painéis apagados enquanto o bot estava offline: reposta na subida
         for g in bot.guilds:
-            if config.GUILD_ID and str(g.id) == str(config.GUILD_ID):
-                guild = g
-                break
-        if guild is None and bot.guilds:
-            guild = bot.guilds[0]
-        if guild:
-            try:
-                await restaurar_matches(guild)
-            except Exception as e:
-                print(f"[restore] erro: {e}", flush=True)
+            for ch in g.text_channels:
+                if _canal_do_painel(ch):
+                    asyncio.create_task(_garantir_painel(ch))
     _init_repo_push()
     if not PERSIST_STARTED:
         PERSIST_STARTED = True
