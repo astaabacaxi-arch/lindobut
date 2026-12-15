@@ -1087,7 +1087,7 @@ def montar_aviso(info: dict, guild) -> AvisoView:
     return AvisoView(linhas[0], linhas[1], duracao_txt)
 
 
-# --- Filtro de links: qualquer link que alguém mandar em qualquer chat é apagado na hora ---
+# --- Filtro de mensagens: sem link, sem muralha de texto ---
 LINK_RE = re.compile(
     r"(https?://\S+"
     r"|www\.\S+"
@@ -1095,17 +1095,32 @@ LINK_RE = re.compile(
     r"|(?<![\w-])[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|gg|io|dev|app|br|tv|ly|to|cc|me|co|xyz|site|online|store|fun|icu|click|link|page|bio|info|us|uk)(?![\w-]))",
     re.IGNORECASE,
 )
+LIMITE_CHARS = 200   # mensagem normal fica até200 caracteres
+LIMITE_LINHAS = 5    # spam vertical (a/a/a/...) morre acima de5 linhas
+
+
+def violacoes_filtro(conteudo: str) -> list:
+    """Lista os motivos pelos quais a mensagem deve sumir (vazia = ok)."""
+    motivos = []
+    if LINK_RE.search(conteudo):
+        motivos.append("link")
+    if len(conteudo) > LIMITE_CHARS:
+        motivos.append("caracteres")
+    if conteudo.count("\n") + 1 > LIMITE_LINHAS:
+        motivos.append("linhas")
+    return motivos
 
 
 @bot.event
 async def on_message(message: discord.Message):
-    # bots são isentos; gente não manda link em lugar nenhum do servidor
+    # bots são isentos; limite vale pra gente em qualquer canal do servidor
     if message.author.bot or message.guild is None:
         return
-    if LINK_RE.search(message.content or ""):
+    motivos = violacoes_filtro(message.content or "")
+    if motivos:
         try:
             await message.delete()
-            print(f"[filtro] link apagado: {message.author} em #{message.channel}", flush=True)
+            print(f"[filtro] {','.join(motivos)} apagado: {message.author} em #{message.channel}", flush=True)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
 
