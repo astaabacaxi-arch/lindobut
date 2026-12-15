@@ -1196,7 +1196,8 @@ async def on_message(message: discord.Message):
             pass
 
 
-PAINEL_TOPIC = "Painel iTinder"
+PAINEL_TOPIC = "Server oficial do bot: https://discord.gg/GSsGrxPCgj"
+_PAINEL_TOPIC_ANTIGO = "Painel iTinder"  # compat: canais criados antes da mudança
 
 
 @bot.event
@@ -1208,7 +1209,7 @@ async def on_guild_join(guild: discord.Guild):
         return  # no servidor casa o painel já existe
     # evita duplicar se o bot sair e voltar
     for ch in guild.text_channels:
-        if (ch.topic or "").startswith(PAINEL_TOPIC):
+        if _canal_do_painel(ch):
             return
     overwrites = {
         guild.default_role: _ow(
@@ -1237,7 +1238,7 @@ async def on_guild_join(guild: discord.Guild):
         canal = await guild.create_text_channel(
             "ᰔ",
             overwrites=overwrites,
-            topic=PAINEL_TOPIC + " — clique nos botões para entrar na fila",
+            topic=PAINEL_TOPIC,
         )
         await canal.send(view=PainelView())
         print(f"[join] painel criado em {guild.name} ({guild.id})", flush=True)
@@ -1252,7 +1253,10 @@ _painel_pendente: set = set()  # canais com reenvio em andamento (anti-flood)
 
 
 def _canal_do_painel(channel) -> bool:
-    return isinstance(channel, discord.TextChannel) and (channel.topic or "").startswith(PAINEL_TOPIC)
+    if not isinstance(channel, discord.TextChannel):
+        return False
+    topic = channel.topic or ""
+    return topic.startswith(PAINEL_TOPIC) or topic.startswith(_PAINEL_TOPIC_ANTIGO)
 
 
 async def _garantir_painel(canal: discord.TextChannel, delay: float = 0.0):
@@ -1331,9 +1335,16 @@ async def on_ready():
         except Exception as e:
             print(f"[restore] erro: {e}", flush=True)
         # painéis apagados enquanto o bot estava offline: reposta na subida
+        # (e migra o tópico antigo pro novo, com o link do server oficial)
         for g in bot.guilds:
             for ch in g.text_channels:
                 if _canal_do_painel(ch):
+                    if not (ch.topic or "").startswith(PAINEL_TOPIC):
+                        try:
+                            await ch.edit(topic=PAINEL_TOPIC)
+                            print(f"[painel] tópico atualizado em {g.name}", flush=True)
+                        except Exception:
+                            pass
                     asyncio.create_task(_garantir_painel(ch))
     _init_repo_push()
     if not PERSIST_STARTED:
