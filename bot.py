@@ -1228,6 +1228,7 @@ async def on_guild_join(guild: discord.Guild):
             send_messages=True,
             embed_links=True,
             attach_files=True,
+            read_message_history=True,
             manage_channels=True,
             manage_messages=True,
         ),
@@ -1244,6 +1245,54 @@ async def on_guild_join(guild: discord.Guild):
         print(f"[join] sem permissão pra criar o canal do painel em {guild.name} ({guild.id})", flush=True)
     except Exception as e:
         print(f"[join] erro ao criar painel em {guild.name}: {e}", flush=True)
+
+
+# ---------- painel imortal: se apagarem, o bot reposta sozinho ----------
+_painel_pendente: set = set()  # canais com reenvio em andamento (anti-flood)
+
+
+def _canal_do_painel(channel) -> bool:
+    return isinstance(channel, discord.TextChannel) and (channel.topic or "").startswith(PAINEL_TOPIC)
+
+
+async def _garantir_painel(canal: discord.TextChannel, delay: float = 0.0):
+    """Garante que o painel exista no canal; se tiver sumido, reenvia.
+    Vários deletes seguidos geram UM reenvio só (trava por canal)."""
+    if canal.id in _painel_pendente:
+        return
+    _painel_pendente.add(canal.id)
+    try:
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            async for msg in canal.history(limit=25):
+                if bot.user and msg.author.id == bot.user.id and msg.components:
+                    return  # painel ainda está lá, nada a fazer
+        except discord.Forbidden:
+            pass  # sem ver histórico: manda mesmo assim (pior caso, ADM apaga o extra)
+        await canal.send(view=PainelView())
+        print(f"[painel] reenviado em {canal.guild.name} #{canal.name}", flush=True)
+    except discord.Forbidden:
+        print(f"[painel] sem permissão pra reenviar em {canal.guild.name}", flush=True)
+    except Exception as e:
+        print(f"[painel] erro ao garantir painel: {e}", flush=True)
+    finally:
+        _painel_pendente.discard(canal.id)
+
+
+@bot.event
+async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
+    # raw = funciona mesmo pra mensagens fora do cache (ex.: pós-reinício)
+    canal = bot.get_channel(payload.channel_id)
+    if _canal_do_painel(canal):
+        asyncio.create_task(_garantir_painel(canal, delay=5.0))
+
+
+@bot.event
+async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent):
+    canal = bot.get_channel(payload.channel_id)
+    if _canal_do_painel(canal):
+        asyncio.create_task(_garantir_painel(canal, delay=5.0))
 
 
 @bot.event
@@ -1281,6 +1330,11 @@ async def on_ready():
             await restaurar_matches()
         except Exception as e:
             print(f"[restore] erro: {e}", flush=True)
+        # painéis apagados enquanto o bot estava offline: reposta na subida
+        for g in bot.guilds:
+            for ch in g.text_channels:
+                if _canal_do_painel(ch):
+                    asyncio.create_task(_garantir_painel(ch))
     _init_repo_push()
     if not PERSIST_STARTED:
         PERSIST_STARTED = True
