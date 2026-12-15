@@ -3,7 +3,8 @@ name: diag
 on:
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: write
 
 jobs:
   diag:
@@ -14,4 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: diagnostico somente leitura
-        run: python3 tools/diag.py
+        run: |
+          python3 tools/diag.py | tee tools/diag_report.txt
+          git config user.name "diag"
+          git config user.email "diag@users.noreply.github.com"
+          git add tools/diag_report.txt
+          git commit -m "chore: diag report" || exit 0
+          git push
