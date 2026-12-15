@@ -105,6 +105,17 @@ def record_match(user_a: int | str, user_b: int | str) -> None:
         )
 
 
+def has_matched(user_a: int | str, user_b: int | str) -> bool:
+    """True se esse par já deu match alguma vez (match repetido é proibido)."""
+    a, b = _pair(user_a, user_b)
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM matched_pairs WHERE user_low = ? AND user_high = ?",
+            (a, b),
+        ).fetchone()
+        return row is not None
+
+
 def fila_add(tipo: str, user_id: int | str) -> None:
     with _connect() as conn:
         conn.execute(

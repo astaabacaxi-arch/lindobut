@@ -572,6 +572,9 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
                 continue
             if not compativel(p, outro_p):
                 continue
+            if db.has_matched(uid, outro_id):
+                # esse par já deu match antes: só pode uma vez
+                continue
 
             # MATCH encontrado: resolve o membro e reserva.
             outro = interaction.guild.get_member(outro_id) if interaction.guild else None
