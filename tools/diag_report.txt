@@ -1,0 +1,31 @@
+BOT: 𝖢𝗎𝗉𝗂𝖽𝗈 (id 1580297095338790934)
+2FA DO DONO DO BOT (mfa_enabled): NAO ❌
+SERVIDORES: 3
+
+============================================================
+SERVER: Chat Pernambuco - PE (id 1142972723866390548)
+  admin: SIM
+  exige 2FA pra moderação (mfa_level): SIM ⚠️
+  ⚠️ CANAL ᰔ NÃO EXISTE NESSE SERVER (criação falhou ou bot entrou com código antigo)
+
+============================================================
+SERVER: 67 (id 1564400227765723257)
+  admin: SIM
+  exige 2FA pra moderação (mfa_level): não
+
+  CANAL: #ᰔ (texto, id 1582482985150849278)
+    topic: Server oficial do bot: https://discord.gg/GSsGrxPCgj
+    @everyone:
+      PERMITE: ['VIEW_CHANNEL']
+      NEGA:    ['ADD_REACTIONS', 'ATTACH_FILES', 'CREATE_PRIVATE_THREADS', 'CREATE_PUBLIC_THREADS', 'SEND_MESSAGES', 'SEND_MESSAGES_IN_THREADS', 'SEND_POLLS', 'SEND_TTS_MESSAGES', 'SEND_VOICE_MESSAGES']
+    membro 1580297095338790934:
+      PERMITE: ['ATTACH_FILES', 'EMBED_LINKS', 'MANAGE_CHANNELS', 'MANAGE_MESSAGES', 'READ_MESSAGE_HISTORY', 'SEND_MESSAGES', 'VIEW_CHANNEL']
+
+============================================================
+SERVER: iTinder (id 1580306188665622793)
+  admin: SIM
+  exige 2FA pra moderação (mfa_level): não
+
+  CANAL: #ᰔ (texto, id 1580313692598178022)
+    @everyone:
+      NEGA:    ['SEND_MESSAGES']
