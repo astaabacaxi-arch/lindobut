@@ -31,8 +31,9 @@ BANNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "ban
 
 fila_texto: set[int] = set()
 fila_call: set[int] = set()
+fila_origem: dict[int, int] = {}  # user_id -> guild_id de onde entrou na fila
 cooldowns: dict[int, float] = {}
-matches_ativos: dict[int, dict] = {}  # text_channel_id -> info
+matches_ativos: dict[int, dict] = {}  # text_channel_id -> info (cross: 2 chaves -> mesmo info)
 fila_lock = asyncio.Lock()
 _last_click: dict[tuple[int, str], float] = {}
 _last_ephemeral: dict[int, dict] = {}
@@ -479,6 +480,7 @@ class PainelRow2(ui.ActionRow):
             estava_call = interaction.user.id in fila_call
             fila_texto.discard(interaction.user.id)
             fila_call.discard(interaction.user.id)
+            fila_origem.pop(interaction.user.id, None)
             db.fila_remove_user(interaction.user.id)
 
         if estava_texto or estava_call:
@@ -558,13 +560,22 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             )
             return
 
-        # Procura alguém compatível na mesma fila.
-        for outro_id in list(fila):
-            if outro_id == uid:
-                continue
+        # Procura alguém compatível: PRIMEIRO no mesmo server; se não tiver,
+        # procura em outros servers (cross só pra texto — call não atravessa voz).
+        gid = interaction.guild.id if interaction.guild else None
+        candidatos = [c for c in fila if c != uid]
+        # origem None = fila antiga (pré-atualização): trata como local, igual antes
+        locais = [c for c in candidatos if fila_origem.get(c) in (gid, None)]
+        de_fora = (
+            [c for c in candidatos if fila_origem.get(c) not in (None, gid)]
+            if tipo == "texto"
+            else []
+        )
+        for outro_id in locais + de_fora:
             if usuario_em_match(outro_id) is not None:
                 # Defesa: não casa com quem já está em match ativo.
                 fila.discard(outro_id)
+                fila_origem.pop(outro_id, None)
                 db.fila_remove(tipo, outro_id)
                 continue
             outro_p = db.get_profile(outro_id)
@@ -576,15 +587,20 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
                 # esse par já deu match antes: só pode uma vez
                 continue
 
-            # MATCH encontrado: resolve o membro e reserva.
-            outro = interaction.guild.get_member(outro_id) if interaction.guild else None
-            if outro is None and interaction.guild is not None:
+            # MATCH encontrado: resolve o membro no server de ORIGEM dele.
+            eh_cross = outro_id in de_fora
+            guild_outro = (
+                bot.get_guild(fila_origem.get(outro_id)) if eh_cross else interaction.guild
+            )
+            outro = guild_outro.get_member(outro_id) if guild_outro else None
+            if outro is None and guild_outro is not None:
                 try:
-                    outro = await interaction.guild.fetch_member(outro_id)
+                    outro = await guild_outro.fetch_member(outro_id)
                 except Exception:
                     outro = None
             if outro is None:
                 fila.discard(outro_id)
+                fila_origem.pop(outro_id, None)
                 db.fila_remove(tipo, outro_id)
                 continue
 
@@ -593,16 +609,20 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             fila_call.discard(uid)
             fila_texto.discard(outro_id)
             fila_call.discard(outro_id)
+            fila_origem.pop(uid, None)
+            fila_origem.pop(outro_id, None)
             db.fila_remove_user(uid)
             db.fila_remove_user(outro_id)
             db.record_match(uid, outro_id)
-            match_info = (outro, p, outro_p)
+            match_info = (outro, p, outro_p, guild_outro if eh_cross else None)
             break
 
         if match_info is None:
             # Ninguém compatível agora: entra na fila.
             fila.add(uid)
-            db.fila_add(tipo, uid)
+            if gid:
+                fila_origem[uid] = gid
+            db.fila_add(tipo, uid, gid)
             await _replace_ephemeral(
                 interaction,
                 f"você entrou na fila de **{nome_fila}**.",
@@ -610,14 +630,19 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             return
 
     # Fora do lock: cria o match (chamadas de API podem demorar).
-    outro, p, outro_p = match_info
+    outro, p, outro_p, guild_cross = match_info
     nome_outro = (outro_p.get("nome") or getattr(outro, "display_name", "alguém")).strip()
     await _replace_ephemeral(
         interaction,
         f"match com **{nome_outro}**. abre o canal privado.",
     )
     try:
-        await criar_match(interaction.guild, interaction.user, outro, p, outro_p, tipo)
+        if guild_cross is not None:
+            await criar_match_cross(
+                interaction.guild, interaction.user, guild_cross, outro, p, outro_p
+            )
+        else:
+            await criar_match(interaction.guild, interaction.user, outro, p, outro_p, tipo)
     except Exception as e:
         print(f"[match] erro ao criar match: {e}", flush=True)
         try:
@@ -806,6 +831,141 @@ async def criar_match(
     asyncio.create_task(timer_match(canal_texto))
 
 
+AVISO_CROSS = (
+    "🌐 **essa pessoa é de outro servidor!** se rolar química, "
+    "combinem de conversar no privado — pede o nick da conta dela. 😉"
+)
+
+
+async def criar_match_cross(
+    guild_a: discord.Guild,
+    u_a: discord.Member,
+    guild_b: discord.Guild,
+    u_b: discord.Member,
+    p_a: dict,
+    p_b: dict,
+):
+    """Match de TEXTO entre servers diferentes: um canal privado em cada server,
+    espelhados por webhook. Call nunca é cross (voz não atravessa servers)."""
+    p_a = dict(p_a) if p_a else {}
+    p_b = dict(p_b) if p_b else {}
+    if not (p_a.get("nome") or "").strip():
+        p_a["nome"] = getattr(u_a, "display_name", "") or "usuário"
+    if not (p_b.get("nome") or "").strip():
+        p_b["nome"] = getattr(u_b, "display_name", "") or "usuário"
+    n_a = p_a["nome"].strip()
+    n_b = p_b["nome"].strip()
+    base_nome = f"{sanitize_nome(n_a)} ᰔ {sanitize_nome(n_b)}"
+    nome_canal = base_nome[:90]
+    user_perms = _perms_participante("texto")
+
+    async def _mk_canal(guild: discord.Guild, membro: discord.Member):
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            membro: user_perms,
+            guild.me: _ow(
+                view_channel=True,
+                send_messages=True,
+                embed_links=True,
+                attach_files=True,
+                read_message_history=True,
+                manage_channels=True,
+                manage_messages=True,
+                manage_webhooks=True,
+            ),
+        }
+        try:
+            return await guild.create_text_channel(
+                nome_canal, overwrites=overwrites, topic=f"Match {n_a} & {n_b}"
+            )
+        except discord.HTTPException:
+            return await guild.create_text_channel(
+                base_nome.replace(" ", "-")[:90],
+                overwrites=overwrites,
+                topic=f"Match {n_a} & {n_b}",
+            )
+
+    canal_a = await _mk_canal(guild_a, u_a)
+    try:
+        canal_b = await _mk_canal(guild_b, u_b)
+    except Exception:
+        try:
+            await canal_a.delete()
+        except Exception:
+            pass
+        raise
+    try:
+        web_a = await canal_a.create_webhook(name="Cupido")
+        web_b = await canal_b.create_webhook(name="Cupido")
+    except Exception:
+        for c in (canal_a, canal_b):
+            try:
+                await c.delete()
+            except Exception:
+                pass
+        raise
+
+    duracao = config.MATCH_TIMER_TEXTO
+    started_at = time.time()
+    info = {
+        "u1": u_a.id,
+        "u2": u_b.id,
+        "voz": None,
+        "tipo": "texto",
+        "cross": True,
+        "espelho": {canal_a.id: canal_b.id, canal_b.id: canal_a.id},
+        "webhooks": {canal_a.id: web_a, canal_b.id: web_b},
+        "msgmap": {},
+        "duracao": duracao,
+        "started_at": started_at,
+        "confirmacoes": set(),
+        "tick": asyncio.Event(),
+    }
+    matches_ativos[canal_a.id] = info
+    matches_ativos[canal_b.id] = info
+    try:
+        db.open_session(canal_a.id, None, u_a.id, u_b.id, "texto", started_at, duracao, peer_id=canal_b.id)
+        db.open_session(canal_b.id, None, u_a.id, u_b.id, "texto", started_at, duracao, peer_id=canal_a.id)
+    except Exception as e:
+        print(f"[db] erro ao abrir sessao cross: {e}", flush=True)
+    asyncio.create_task(_persist_now())
+
+    timer_min = max(1, duracao // 60)
+    duracao_txt = f"{timer_min} minutos"
+    _, det_a = perfil_bonito(p_a)
+    _, det_b = perfil_bonito(p_b)
+    emoji_a = genero_emoji(_normaliza_genero(p_a.get("genero")) or "-")
+    emoji_b = genero_emoji(_normaliza_genero(p_b.get("genero")) or "-")
+    com_banner = os.path.exists(BANNER)
+    # Card por canal: menção só pra quem é DAQUELE server; o de fora vira nome em negrito.
+    cards = (
+        (canal_a, f"{emoji_a} <@{u_a.id}> • {det_a}", f"{emoji_b} **{n_b}** • {det_b}"),
+        (canal_b, f"{emoji_a} **{n_a}** • {det_a}", f"{emoji_b} <@{u_b.id}> • {det_b}"),
+    )
+    for canal, linha1, linha2 in cards:
+        try:
+            await canal.send(
+                view=MatchView(linha1, linha2, duracao_txt, com_banner=com_banner),
+                **({"file": discord.File(BANNER)} if com_banner else {}),
+            )
+            await canal.send(AVISO_CROSS)
+        except Exception as e:
+            print(f"[cross] erro ao enviar card: {e}", flush=True)
+    asyncio.create_task(timer_match(canal_a))
+
+
+def _canais_sessao(info: dict, canal_ref) -> list:
+    """Canais de texto da sessão: 1 (local) ou 2 (cross)."""
+    if not info.get("cross"):
+        return [canal_ref] if canal_ref else []
+    canais = []
+    for cid in info.get("espelho", {}):
+        ch = bot.get_channel(cid)
+        if ch:
+            canais.append(ch)
+    return canais or ([canal_ref] if canal_ref else [])
+
+
 async def timer_match(canal_texto: discord.TextChannel):
     info = matches_ativos.get(canal_texto.id)
     if not info:
@@ -831,15 +991,14 @@ async def timer_match(canal_texto: discord.TextChannel):
         if matches_ativos.get(canal_texto.id) != info:
             return
 
-        # fase 2: aviso de ~1 minuto (menções dentro do card)
+        # fase 2: aviso de ~1 minuto (menções dentro do card) — nos 2 canais se cross
         info["confirmacoes"] = set()
-        aviso_msg = None
-        try:
-            aviso_msg = await canal_texto.send(
-                view=montar_aviso(info, canal_texto.guild)
-            )
-        except Exception as e:
-            print(f"[timer] erro ao enviar aviso: {e}", flush=True)
+        avisos = []
+        for ch in _canais_sessao(info, canal_texto):
+            try:
+                avisos.append(await ch.send(view=montar_aviso(info, ch.guild)))
+            except Exception as e:
+                print(f"[timer] erro ao enviar aviso: {e}", flush=True)
 
         try:
             await asyncio.wait_for(
@@ -848,26 +1007,28 @@ async def timer_match(canal_texto: discord.TextChannel):
         except asyncio.TimeoutError:
             break  # tempo esgotado
         # ambos confirmaram -> estende tudo de novo e reinicia o ciclo
-        for m in (aviso_msg,):
+        for m in avisos:
             if m:
                 try:
                     await m.delete()
                 except Exception:
                     pass
-        try:
-            await canal_texto.send(
-                "✅ Conversa estendida! Os dois confirmaram — o tempo recomeçou."
-            )
-        except Exception:
-            pass
+        for ch in _canais_sessao(info, canal_texto):
+            try:
+                await ch.send(
+                    "✅ Conversa estendida! Os dois confirmaram — o tempo recomeçou."
+                )
+            except Exception:
+                pass
         end_at = time.time() + info["duracao"]
         continue
 
     # fim de jogo
-    try:
-        await canal_texto.send("tempo acabou. encerrando o chat.")
-    except Exception:
-        pass
+    for ch in _canais_sessao(info, canal_texto):
+        try:
+            await ch.send("tempo acabou. encerrando o chat.")
+        except Exception:
+            pass
     await asyncio.sleep(3)
     await encerrar_match(canal_texto, motivo="tempo acabou", ja_avisou=True)
 
@@ -889,21 +1050,26 @@ async def encerrar_match(canal, motivo="encerrada", ja_avisou=False):
     for uid in (info.get("u1"), info.get("u2")):
         if uid:
             cooldowns[uid] = agora + config.COOLDOWN_SECONDS
-    matches_ativos.pop(cid, None)
-    try:
-        db.end_session(cid)
-    except Exception:
-        pass
+    canais = _canais_sessao(info, canal)
+    for ch in canais:
+        matches_ativos.pop(ch.id, None)
+        try:
+            db.end_session(ch.id)
+        except Exception:
+            pass
+    matches_ativos.pop(cid, None)  # garantia (ex.: canal já deletado no Discord)
+    info.get("msgmap", {}).clear()
     asyncio.create_task(_persist_now())
 
     if not ja_avisou:
-        try:
-            await canal.send(f"conversa {motivo}. apagando o canal em instantes.")
-            await asyncio.sleep(2)
-        except Exception:
-            pass
+        for ch in canais:
+            try:
+                await ch.send(f"conversa {motivo}. apagando o canal em instantes.")
+            except Exception:
+                pass
+        await asyncio.sleep(2)
 
-    # Deleta canal de voz primeiro.
+    # Deleta canal de voz primeiro (só existe em match local).
     if info and info.get("voz"):
         voz = canal.guild.get_channel(info["voz"]) if getattr(canal, "guild", None) else None
         if voz:
@@ -912,10 +1078,11 @@ async def encerrar_match(canal, motivo="encerrada", ja_avisou=False):
             except Exception:
                 pass
 
-    try:
-        await canal.delete()
-    except Exception:
-        pass
+    for ch in canais:
+        try:
+            await ch.delete()
+        except Exception:
+            pass
 
 
 # ---------- Persistência e restauração de matches (sobrevive ao reinicio) ----------
@@ -970,12 +1137,78 @@ async def _persist_db_task():
         await _persist_now()
 
 
+async def _webhook_do_canal(canal):
+    """Reusa o webhook do bot no canal (pós-restart) ou cria um novo."""
+    try:
+        for w in await canal.webhooks():
+            if w.token and bot.user and w.user and w.user.id == bot.user.id:
+                return w
+    except Exception:
+        pass
+    try:
+        return await canal.create_webhook(name="Cupido")
+    except Exception:
+        return None
+
+
 async def restaurar_matches():
     """Restaura matchs do banco e limpa canais órfãos em TODOS os servidores."""
     # 1) reanexa sessoes abertas do banco (o canal pode estar em qualquer servidor)
+    processados: set[int] = set()
     for s in db.list_open_sessions():
         cid = int(s["channel_id"])
+        if cid in processados:
+            continue
+        peer = int(s["peer_id"]) if s.get("peer_id") else None
         ch = bot.get_channel(cid)
+
+        if peer:  # sessão CROSS: precisa dos dois canais vivos
+            processados.add(peer)
+            ch2 = bot.get_channel(peer)
+            if ch is None or ch2 is None:
+                for c_id, c_obj in ((cid, ch), (peer, ch2)):
+                    try:
+                        db.end_session(c_id)
+                    except Exception:
+                        pass
+                    if c_obj is not None:
+                        try:
+                            await c_obj.delete()
+                        except Exception:
+                            pass
+                continue
+            web1 = await _webhook_do_canal(ch)
+            web2 = await _webhook_do_canal(ch2)
+            if web1 is None or web2 is None:
+                for c_id, c_obj in ((cid, ch), (peer, ch2)):
+                    try:
+                        db.end_session(c_id)
+                    except Exception:
+                        pass
+                    try:
+                        await c_obj.delete()
+                    except Exception:
+                        pass
+                continue
+            info = {
+                "u1": int(s["u1"]),
+                "u2": int(s["u2"]),
+                "voz": None,
+                "tipo": "texto",
+                "cross": True,
+                "espelho": {cid: peer, peer: cid},
+                "webhooks": {cid: web1, peer: web2},
+                "msgmap": {},
+                "duracao": int(s["duration"]),
+                "started_at": float(s["started_at"]),
+                "confirmacoes": set(),
+                "tick": asyncio.Event(),
+            }
+            matches_ativos[cid] = info
+            matches_ativos[peer] = info
+            asyncio.create_task(timer_match(ch))
+            continue
+
         if ch is None:
             try:
                 db.end_session(cid)
@@ -1134,8 +1367,11 @@ def montar_aviso(info: dict, guild) -> AvisoView:
         emoji = genero_emoji(_normaliza_genero(p.get("genero")) or "-")
         if uid in info.get("confirmacoes", set()):
             linhas.append(f"{emoji} **{nome}** • ✅")
-        else:
+        elif m is not None:
             linhas.append(f"{emoji} <@{uid}> • ?")
+        else:
+            # pessoa do outro server (cross): menção não resolve aqui, usa o nome
+            linhas.append(f"{emoji} **{nome}** • ?")
     return AvisoView(linhas[0], linhas[1], duracao_txt)
 
 
@@ -1180,6 +1416,42 @@ def _canal_de_match(channel) -> bool:
     return False
 
 
+async def _espelhar_mensagem(message: discord.Message, info: dict):
+    """Replica a mensagem no canal-par do match cross via webhook (nome+foto reais)."""
+    dest_id = info.get("espelho", {}).get(message.channel.id)
+    web = info.get("webhooks", {}).get(dest_id)
+    if not web:
+        return
+    files = []
+    for att in message.attachments[:5]:  # ex.: mensagem de voz vira arquivo de áudio
+        try:
+            files.append(await att.to_file())
+        except Exception:
+            pass
+    content = message.content or ""
+    for st in message.stickers:  # figurinha vira imagem
+        try:
+            content = (content + "\n" if content else "") + str(st.url)
+        except Exception:
+            pass
+    if not content and not files:
+        return
+    try:
+        sent = await web.send(
+            content=content or None,
+            files=files or None,
+            username=(message.author.display_name or "?")[:80],
+            avatar_url=message.author.display_avatar.url,
+            allowed_mentions=discord.AllowedMentions.none(),
+            wait=True,
+        )
+        info["msgmap"][message.id] = (dest_id, sent.id)
+        if len(info["msgmap"]) > 2000:
+            info["msgmap"].pop(next(iter(info["msgmap"])), None)
+    except Exception as e:
+        print(f"[cross] erro ao espelhar mensagem: {e}", flush=True)
+
+
 @bot.event
 async def on_message(message: discord.Message):
     # bots são isentos
@@ -1197,6 +1469,12 @@ async def on_message(message: discord.Message):
             print(f"[filtro] {','.join(motivos)} apagado: {message.author} em #{message.channel}", flush=True)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
+        return  # mensagem barrada não é espelhada
+
+    # Match cross: replica a mensagem no canal do outro server.
+    info = matches_ativos.get(message.channel.id)
+    if info and info.get("cross") and message.author.id in (info.get("u1"), info.get("u2")):
+        await _espelhar_mensagem(message, info)
 
 
 PAINEL_TOPIC = "Server oficial do bot: https://discord.gg/GSsGrxPCgj"
@@ -1293,6 +1571,19 @@ async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
     canal = bot.get_channel(payload.channel_id)
     if _canal_do_painel(canal):
         asyncio.create_task(_garantir_painel(canal, delay=5.0))
+        return
+    # Apagar sincronizado no match cross: sumiu de um lado, some do outro.
+    info = matches_ativos.get(payload.channel_id)
+    if info and info.get("cross"):
+        par = info.get("msgmap", {}).pop(payload.message_id, None)
+        if par:
+            dest_id, mid = par
+            web = info.get("webhooks", {}).get(dest_id)
+            if web:
+                try:
+                    await web.delete_message(mid)
+                except Exception:
+                    pass
 
 
 @bot.event
@@ -1327,9 +1618,13 @@ async def on_ready():
         RESTAURADO = True
         try:
             fila_texto.clear()
-            fila_texto.update(db.fila_load("texto"))
+            origem_t = db.fila_load("texto")
+            fila_texto.update(origem_t.keys())
             fila_call.clear()
-            fila_call.update(db.fila_load("call"))
+            origem_c = db.fila_load("call")
+            fila_call.update(origem_c.keys())
+            fila_origem.clear()
+            fila_origem.update({u: g for u, g in {**origem_t, **origem_c}.items() if g})
             print(f"[fila] restauradas: texto={len(fila_texto)} call={len(fila_call)}", flush=True)
         except Exception as e:
             print(f"[fila] erro ao restaurar: {e}", flush=True)
