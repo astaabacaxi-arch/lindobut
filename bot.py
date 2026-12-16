@@ -1611,6 +1611,12 @@ def _canal_de_match(channel) -> bool:
     return False
 
 
+def _trecho(texto: str, limite: int = 60) -> str:
+    """Resumo de uma linha pra citar a mensagem respondida."""
+    t = " ".join((texto or "").split())
+    return (t[:limite] + "…") if len(t) > limite else t
+
+
 async def _espelhar_mensagem(message: discord.Message, info: dict):
     """Replica a mensagem no canal-par do match cross via webhook (nome+foto reais)."""
     dest_id = info.get("espelho", {}).get(message.channel.id)
@@ -1623,7 +1629,52 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
             files.append(await att.to_file())
         except Exception:
             pass
-    content = message.content or ""
+    # clean_content: menções (<@id>) viram texto legível (@nome) — do outro
+    # lado o id não existe e a menção crua apareceria quebrada.
+    try:
+        content = message.clean_content or ""
+    except Exception:
+        content = message.content or ""
+    # RESPOSTA (arrastar pro lado): o reply nativo não atravessa webhook,
+    # então o contexto vai como citação no topo da mensagem espelhada.
+    prefixo = ""
+    ref = getattr(message, "reference", None)
+    if ref is not None:
+        replied = getattr(ref, "resolved", None)
+        if not isinstance(replied, discord.Message):
+            replied = getattr(ref, "cached_message", None)
+        if not isinstance(replied, discord.Message) and getattr(ref, "message_id", None):
+            try:
+                replied = await message.channel.fetch_message(ref.message_id)
+            except Exception:
+                replied = None
+        if isinstance(replied, discord.Message):
+            try:
+                quem = getattr(replied.author, "display_name", None) or "?"
+                try:
+                    oq = _trecho(replied.clean_content or "")
+                except Exception:
+                    oq = _trecho(replied.content or "")
+                if not oq and (replied.attachments or replied.stickers):
+                    oq = "📎 mídia"
+                prefixo = (
+                    f"> ↪ **{quem}**: {oq}\n" if oq else f"> ↪ respondendo a **{quem}**\n"
+                )
+            except Exception:
+                prefixo = ""
+    # ENCAMINHADA: o texto não vem no content, vem no "snapshot" da mensagem.
+    for snap in list(getattr(message, "message_snapshots", None) or [])[:3]:
+        try:
+            sc = getattr(snap, "content", "") or ""
+            if sc:
+                content = (content + "\n" if content else "") + f"📨 *encaminhada:* {sc}"
+            for att in list(getattr(snap, "attachments", None) or [])[: max(0, 5 - len(files))]:
+                try:
+                    files.append(await att.to_file())
+                except Exception:
+                    pass
+        except Exception:
+            pass
     for st in message.stickers:  # figurinha vira imagem
         try:
             content = (content + "\n" if content else "") + str(st.url)
@@ -1631,6 +1682,9 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
             pass
     if not content and not files:
         return
+    if prefixo:
+        content = prefixo + content
+    content = content[:1900]
     try:
         # Monta só o que existe: passar files=None explode no discord.py
         # (TypeError) — era isso que fazia mensagens SÓ de texto sumirem
@@ -1651,7 +1705,18 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
         if len(info["msgmap"]) > 2000:
             info["msgmap"].pop(next(iter(info["msgmap"])), None)
     except Exception as e:
-        print(f"[cross] erro ao espelhar mensagem: {e}", flush=True)
+        print(f"[cross] erro ao espelhar mensagem ({type(e).__name__}): {e}", flush=True)
+        # Plano B: reenvia no modo mais simples possível (sem nome/avatar
+        # customizado). Melhor chegar sem a plaquinha do que não chegar.
+        try:
+            sent = await web.send(
+                content=content or "📎 *(anexo não pôde ser espelhado)*",
+                allowed_mentions=discord.AllowedMentions.none(),
+                wait=True,
+            )
+            info["msgmap"][message.id] = (dest_id, sent.id)
+        except Exception as e2:
+            print(f"[cross] plano B também falhou ({type(e2).__name__}): {e2}", flush=True)
 
 
 @bot.event
