@@ -34,6 +34,10 @@ fila_call: set[int] = set()
 fila_origem: dict[int, int] = {}  # user_id -> guild_id de onde entrou na fila
 cooldowns: dict[int, float] = {}
 matches_ativos: dict[int, dict] = {}  # text_channel_id -> info (cross: 2 chaves -> mesmo info)
+# Usuários com match RESERVADO cujo canal ainda está sendo criado (a API demora
+# alguns segundos). Sem isso, nessa janela a pessoa não aparece em matches_ativos
+# e outro caminho (clique/casamenteiro) consegue casá-la de novo -> 2 chats.
+em_criacao: set[int] = set()
 fila_lock = asyncio.Lock()
 _last_click: dict[tuple[int, str], float] = {}
 _last_ephemeral: dict[int, dict] = {}
@@ -529,9 +533,9 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
     match_info = None  # (outro_member, p_self, p_outro)
 
     async with fila_lock:
-        # Bloqueia quem já está em um match ativo.
+        # Bloqueia quem já está em um match ativo OU com match sendo criado.
         canal_match = usuario_em_match(uid)
-        if canal_match is not None:
+        if canal_match is not None or uid in em_criacao:
             await _replace_ephemeral(
                 interaction,
                 "você já tá conversando com alguém. encerra a conversa pra entrar na fila.",
@@ -577,6 +581,8 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             else []
         )
         for outro_id in locais + de_fora:
+            if outro_id in em_criacao:
+                continue  # o match dessa pessoa já está sendo criado
             if usuario_em_match(outro_id) is not None:
                 # Defesa: não casa com quem já está em match ativo.
                 fila.discard(outro_id)
@@ -619,6 +625,9 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             db.fila_remove_user(uid)
             db.fila_remove_user(outro_id)
             db.record_match(uid, outro_id)
+            # Reserva o par até o canal existir (ainda sob o lock).
+            em_criacao.add(uid)
+            em_criacao.add(outro_id)
             match_info = (outro, p, outro_p, guild_outro if eh_cross else None)
             break
 
@@ -637,11 +646,14 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
     # Fora do lock: cria o match (chamadas de API podem demorar).
     outro, p, outro_p, guild_cross = match_info
     nome_outro = (outro_p.get("nome") or getattr(outro, "display_name", "alguém")).strip()
-    await _replace_ephemeral(
-        interaction,
-        f"match com **{nome_outro}**. abre o canal privado.",
-    )
     try:
+        try:
+            await _replace_ephemeral(
+                interaction,
+                f"match com **{nome_outro}**. abre o canal privado.",
+            )
+        except Exception:
+            pass  # aviso efêmero falhou? segue o baile, o canal é o que importa
         if guild_cross is not None:
             await criar_match_cross(
                 interaction.guild, interaction.user, guild_cross, outro, p, outro_p
@@ -657,6 +669,10 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             )
         except Exception:
             pass
+    finally:
+        # Canal criado (ou falhou): libera a reserva dos dois.
+        em_criacao.discard(uid)
+        em_criacao.discard(outro.id)
 
 
 def _ow(**kwargs) -> discord.PermissionOverwrite:
@@ -1041,7 +1057,10 @@ async def _casar_fila(tipo: str):
     fila = fila_texto if tipo == "texto" else fila_call
     pares = []
     async with fila_lock:
-        usuarios = [u for u in list(fila) if usuario_em_match(u) is None]
+        usuarios = [
+            u for u in list(fila)
+            if usuario_em_match(u) is None and u not in em_criacao
+        ]
         perfis = {}
         for u in usuarios:
             p = db.get_profile(u)
@@ -1100,6 +1119,7 @@ async def _casar_fila(tipo: str):
                     fila_call.discard(u)
                     fila_origem.pop(u, None)
                     db.fila_remove_user(u)
+                    em_criacao.add(u)  # trava até o canal existir
                 db.record_match(a, b)
                 usados.add(a)
                 usados.add(b)
@@ -1123,6 +1143,10 @@ async def _casar_fila(tipo: str):
                         f2.add(m.id)
                         fila_origem[m.id] = g.id
                         db.fila_add(tipo, m.id, g.id)
+        finally:
+            # Canal criado (ou falhou): libera a reserva dos dois.
+            em_criacao.discard(ma.id)
+            em_criacao.discard(mb.id)
 
 
 async def _casamenteiro_task():
