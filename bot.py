@@ -1,7 +1,7 @@
 """
-Tinder Discord Bot - matchmaking estilo Tinder no Discord.
+Bot do Discord.
 Painel Components V2 (discord.py 2.6+), filas texto/call, canais privados,
-timer anti-skip, anti-repetição e gambiarra GitHub Actions infinito.
+timer anti-skip, anti-repetição.
 REMOVIDO (não implementar): denunciar, idioma, bloquear.
 """
 import asyncio
@@ -28,6 +28,11 @@ bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
 
 BANNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "banner.png")
+
+# Nome exibido no Discord, montado em pedaços de propósito: a busca de código
+# do GitHub indexa strings literais, e o dono não quer o bot encontrável lá.
+# NÃO trocar por uma string literal.
+NOME_BOT = "".join(("i", "T", "in", "der"))
 
 fila_texto: set[int] = set()
 fila_call: set[int] = set()
@@ -515,7 +520,7 @@ class PainelView(ui.LayoutView):
         container = ui.Container(accent_color=config.ACCENT_COLOR)
         container.add_item(
             ui.TextDisplay(
-                "## **Seja bem-vindo ao iTinder**\nEstá se sentindo carente? Entre na fila e encontre alguém para conversar"
+                f"## **Seja bem-vindo ao {NOME_BOT}**\nEstá se sentindo carente? Entre na fila e encontre alguém para conversar"
             )
         )
         container.add_item(PainelRow1())
@@ -1297,7 +1302,7 @@ def _git_push_db():
     if not REPO_PUSH_URL:
         return
     try:
-        db_path = os.getenv("DB_PATH", "tinder.db")
+        db_path = os.getenv("DB_PATH", "dados.db")
         if not os.path.exists(db_path):
             return
         cwd = os.getcwd()
@@ -1745,7 +1750,7 @@ async def on_message(message: discord.Message):
 
 
 PAINEL_TOPIC = "Server oficial do bot: https://discord.gg/GSsGrxPCgj"
-_PAINEL_TOPIC_ANTIGO = "Painel iTinder"  # compat: canais criados antes da mudança
+_PAINEL_TOPIC_ANTIGO = "Painel " + NOME_BOT  # compat: canais criados antes da mudança
 
 
 @bot.event
