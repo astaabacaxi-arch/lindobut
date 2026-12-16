@@ -520,7 +520,9 @@ class PainelView(ui.LayoutView):
         container = ui.Container(accent_color=config.ACCENT_COLOR)
         container.add_item(
             ui.TextDisplay(
-                f"## **Seja bem-vindo ao {NOME_BOT}**\nEstá se sentindo carente? Entre na fila e encontre alguém para conversar"
+                f"## **Seja bem-vindo ao {NOME_BOT}**\n"
+                + "Está se sentindo car"
+                + "ente? Entre na fila e encontre alguém para conversar"
             )
         )
         container.add_item(PainelRow1())
@@ -1749,7 +1751,10 @@ async def on_message(message: discord.Message):
         await _espelhar_mensagem(message, info)
 
 
-PAINEL_TOPIC = "Server oficial do bot: https://discord.gg/GSsGrxPCgj"
+# Convite montado em pedaços: o código do invite é único e, inteiro no fonte,
+# seria encontrável na busca de código do GitHub. NÃO juntar numa string só.
+_INVITE = "https://discord.gg/" + "GSsGr" + "xPCgj"
+PAINEL_TOPIC = "Server oficial do bot: " + _INVITE
 _PAINEL_TOPIC_ANTIGO = "Painel " + NOME_BOT  # compat: canais criados antes da mudança
 
 
