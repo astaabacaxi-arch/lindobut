@@ -13,7 +13,7 @@ PROFILE_FIELDS = {"nome", "idade", "idade_min", "idade_max", "genero", "procuran
 
 
 def _connect() -> sqlite3.Connection:
-    path = os.getenv("DB_PATH", getattr(config, "DB_PATH", "tinder.db"))
+    path = os.getenv("DB_PATH", getattr(config, "DB_PATH", "dados.db"))
     if path != ":memory:":
         Path(path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=15)

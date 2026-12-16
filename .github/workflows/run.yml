@@ -10,7 +10,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: itinder-bot-run
+  group: bot-run
   cancel-in-progress: false
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
       DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
       GUILD_ID: ${{ secrets.GUILD_ID }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      DB_PATH: itinder.db
+      DB_PATH: dados.db
     steps:
       - uses: actions/setup-python@v5
         with:
