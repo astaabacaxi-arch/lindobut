@@ -1173,6 +1173,11 @@ async def timer_match(canal_texto: discord.TextChannel):
     if not info:
         return
     end_at = info["started_at"] + info["duracao"]
+    # Garantia pós-restart: se o bot voltou com a conversa já nos descontos
+    # finais (ou estourada durante o downtime), dá uma janela justa de 90s
+    # pra dupla confirmar — em vez de encerrar na cara de quem tava clicando.
+    if end_at - time.time() < 90:
+        end_at = time.time() + 90
 
     while True:
         if matches_ativos.get(canal_texto.id) != info:
@@ -1201,6 +1206,8 @@ async def timer_match(canal_texto: discord.TextChannel):
                 avisos.append(await ch.send(view=montar_aviso(info, ch.guild)))
             except Exception as e:
                 print(f"[timer] erro ao enviar aviso: {e}", flush=True)
+        # guarda os cards pra atualizar o ✅ nos DOIS canais quando alguém confirmar
+        info["avisos_msgs"] = [m for m in avisos if m]
 
         try:
             await asyncio.wait_for(
@@ -1209,6 +1216,7 @@ async def timer_match(canal_texto: discord.TextChannel):
         except asyncio.TimeoutError:
             break  # tempo esgotado
         # ambos confirmaram -> estende tudo de novo e reinicia o ciclo
+        info["avisos_msgs"] = []
         for m in avisos:
             if m:
                 try:
@@ -1467,7 +1475,9 @@ class EncerrarRow(ui.ActionRow):
         ch = interaction.channel
         info = matches_ativos.get(getattr(ch, "id", None))
         if info is None:
-            await _silent_ack(interaction)
+            await _replace_ephemeral(
+                interaction, "essa conversa já foi encerrada. 😕"
+            )
             return
         if (time.time() - info.get("started_at", 0)) < 30:
             await _replace_ephemeral(
@@ -1484,7 +1494,14 @@ class ContinuarRow(ui.ActionRow):
     async def continuar(self, interaction: discord.Interaction, button: ui.Button):
         ch = interaction.channel
         info = matches_ativos.get(getattr(ch, "id", None)) if ch else None
-        if not info or interaction.user.id not in (info.get("u1"), info.get("u2")):
+        if not info:
+            # card morto (conversa encerrada/bot reiniciou): responde algo,
+            # silêncio total deixava a pessoa clicando sem entender nada
+            await _replace_ephemeral(
+                interaction, "essa conversa já foi encerrada. 😕"
+            )
+            return
+        if interaction.user.id not in (info.get("u1"), info.get("u2")):
             await _silent_ack(interaction)
             return
         # já confirmou: só acena (check verde), não repete a mensagem
@@ -1501,13 +1518,15 @@ class ContinuarRow(ui.ActionRow):
                 await interaction.response.defer()
         except Exception:
             pass
-        # atualiza o card: quem confirmou vira ✅ (sem menção)
-        try:
-            await interaction.message.edit(
-                view=montar_aviso(info, getattr(interaction, "guild", None))
-            )
-        except Exception:
-            pass
+        # atualiza o card nos DOIS canais (cross): quem confirmou vira ✅
+        cards = list(info.get("avisos_msgs") or [])
+        if interaction.message and interaction.message not in cards:
+            cards.append(interaction.message)
+        for m in cards:
+            try:
+                await m.edit(view=montar_aviso(info, getattr(m, "guild", None)))
+            except Exception:
+                pass
         if len(info["confirmacoes"]) >= 2:
             tick = info.get("tick")
             if tick:
