@@ -61,6 +61,15 @@ def init_db() -> None:
                 ended INTEGER NOT NULL DEFAULT 0
             )
         """)
+        # migrações leves (bancos antigos ganham as colunas novas)
+        for stmt in (
+            "ALTER TABLE fila ADD COLUMN guild_id TEXT",
+            "ALTER TABLE match_sessions ADD COLUMN peer_id TEXT",
+        ):
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass  # coluna já existe
 
 
 def get_profile(user_id: int | str) -> dict[str, Any] | None:
@@ -116,11 +125,11 @@ def has_matched(user_a: int | str, user_b: int | str) -> bool:
         return row is not None
 
 
-def fila_add(tipo: str, user_id: int | str) -> None:
+def fila_add(tipo: str, user_id: int | str, guild_id: int | str | None = None) -> None:
     with _connect() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO fila (tipo, user_id) VALUES (?, ?)",
-            (tipo, str(user_id)),
+            "INSERT OR REPLACE INTO fila (tipo, user_id, guild_id) VALUES (?, ?, ?)",
+            (tipo, str(user_id), str(guild_id) if guild_id else None),
         )
 
 
@@ -137,20 +146,21 @@ def fila_remove_user(user_id: int | str) -> None:
         conn.execute("DELETE FROM fila WHERE user_id = ?", (str(user_id),))
 
 
-def fila_load(tipo: str) -> set[int]:
+def fila_load(tipo: str) -> dict[int, int | None]:
+    """Retorna {user_id: guild_id de origem (ou None)}."""
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT user_id FROM fila WHERE tipo = ?", (tipo,)
+            "SELECT user_id, guild_id FROM fila WHERE tipo = ?", (tipo,)
         ).fetchall()
-        return {int(r[0]) for r in rows}
+        return {int(r[0]): (int(r[1]) if r[1] else None) for r in rows}
 
 
-def open_session(channel_id, voice_id, u1, u2, tipo, started_at, duration) -> None:
+def open_session(channel_id, voice_id, u1, u2, tipo, started_at, duration, peer_id=None) -> None:
     with _connect() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO match_sessions "
-            "(channel_id, voice_id, u1, u2, tipo, started_at, duration, ended) "
-            "VALUES (?,?,?,?,?,?,?,0)",
+            "(channel_id, voice_id, u1, u2, tipo, started_at, duration, ended, peer_id) "
+            "VALUES (?,?,?,?,?,?,?,0,?)",
             (
                 str(channel_id),
                 str(voice_id) if voice_id else None,
@@ -159,6 +169,7 @@ def open_session(channel_id, voice_id, u1, u2, tipo, started_at, duration) -> No
                 tipo,
                 float(started_at),
                 int(duration),
+                str(peer_id) if peer_id else None,
             ),
         )
 
