@@ -40,6 +40,7 @@ _last_ephemeral: dict[int, dict] = {}
 _ui_locks: dict[int, asyncio.Lock] = {}
 RESTAURADO = False
 PERSIST_STARTED = False
+MATCHMAKER_STARTED = False
 
 
 def _get_ui_lock(user_id: int) -> asyncio.Lock:
@@ -426,6 +427,10 @@ class PerfilModal(ui.Modal, title="seu perfil"):
             interaction,
             "perfil pronto. agora é só entrar na fila.",
         )
+        # Se a pessoa já estava na fila, o perfil novo pode destravar um match
+        # na hora (ex.: mudou gênero/faixa de idade) — sem precisar sair e voltar.
+        asyncio.create_task(_casar_fila("texto"))
+        asyncio.create_task(_casar_fila("call"))
 
 
 # ---------- painel principal (Components V2) ----------
@@ -964,6 +969,109 @@ def _canais_sessao(info: dict, canal_ref) -> list:
         if ch:
             canais.append(ch)
     return canais or ([canal_ref] if canal_ref else [])
+
+
+# ---------- Casamenteiro automático ----------
+# Casa quem JÁ está na fila sem precisar de clique novo: cobre reinício do bot,
+# edição de perfil/gênero com a pessoa na fila, e pares cross que se tornaram
+# possíveis depois que cada um entrou na fila no seu server.
+async def _casar_fila(tipo: str):
+    fila = fila_texto if tipo == "texto" else fila_call
+    pares = []
+    async with fila_lock:
+        usuarios = [u for u in list(fila) if usuario_em_match(u) is None]
+        perfis = {}
+        for u in usuarios:
+            p = db.get_profile(u)
+            if p and perfil_completo(p):
+                perfis[u] = p
+        usados: set[int] = set()
+        for a in usuarios:
+            if a in usados or a not in perfis:
+                continue
+            ga_id = fila_origem.get(a)
+            if not ga_id:
+                continue  # fila antiga sem origem: casa quando a pessoa clicar
+            ga = bot.get_guild(ga_id)
+            ma = ga.get_member(a) if ga else None
+            if ma is None and ga is not None:
+                try:
+                    ma = await ga.fetch_member(a)
+                except Exception:
+                    ma = None
+            if ma is None:  # saiu do server de origem: fora da fila
+                fila.discard(a)
+                fila_origem.pop(a, None)
+                db.fila_remove(tipo, a)
+                continue
+            resto = [
+                b for b in usuarios
+                if b != a and b not in usados and b in perfis and fila_origem.get(b)
+            ]
+            locais = [b for b in resto if fila_origem.get(b) == ga_id]
+            de_fora = (
+                [b for b in resto if fila_origem.get(b) != ga_id]
+                if tipo == "texto"
+                else []
+            )
+            for b in locais + de_fora:
+                if not compativel(perfis[a], perfis[b]):
+                    continue
+                if db.has_matched(a, b):
+                    continue
+                gb = bot.get_guild(fila_origem.get(b))
+                mb = gb.get_member(b) if gb else None
+                if mb is None and gb is not None:
+                    try:
+                        mb = await gb.fetch_member(b)
+                    except Exception:
+                        mb = None
+                if mb is None:
+                    fila.discard(b)
+                    fila_origem.pop(b, None)
+                    db.fila_remove(tipo, b)
+                    usados.add(b)
+                    continue
+                # Reserva o par (mesma rotina do clique).
+                for u in (a, b):
+                    fila_texto.discard(u)
+                    fila_call.discard(u)
+                    fila_origem.pop(u, None)
+                    db.fila_remove_user(u)
+                db.record_match(a, b)
+                usados.add(a)
+                usados.add(b)
+                pares.append((ga, ma, gb, mb, perfis[a], perfis[b]))
+                break
+    # Fora do lock: cria os matchs (API pode demorar).
+    for ga, ma, gb, mb, pa, pb in pares:
+        try:
+            if ga.id == gb.id:
+                await criar_match(ga, ma, mb, pa, pb, tipo)
+            else:
+                await criar_match_cross(ga, ma, gb, mb, pa, pb)
+            print(f"[casamenteiro] match automático: {ma.id} x {mb.id} ({tipo})", flush=True)
+        except Exception as e:
+            print(f"[casamenteiro] erro ao criar match: {e}", flush=True)
+            # devolve os dois pra fila pra tentar de novo na próxima varredura
+            async with fila_lock:
+                f2 = fila_texto if tipo == "texto" else fila_call
+                for g, m in ((ga, ma), (gb, mb)):
+                    if usuario_em_match(m.id) is None:
+                        f2.add(m.id)
+                        fila_origem[m.id] = g.id
+                        db.fila_add(tipo, m.id, g.id)
+
+
+async def _casamenteiro_task():
+    """Varre as filas periodicamente — o match deixa de depender do clique."""
+    while True:
+        await asyncio.sleep(45)
+        try:
+            await _casar_fila("texto")
+            await _casar_fila("call")
+        except Exception as e:
+            print(f"[casamenteiro] erro: {e}", flush=True)
 
 
 async def timer_match(canal_texto: discord.TextChannel):
@@ -1648,6 +1756,13 @@ async def on_ready():
     if not PERSIST_STARTED:
         PERSIST_STARTED = True
         asyncio.create_task(_persist_db_task())
+    global MATCHMAKER_STARTED
+    if not MATCHMAKER_STARTED:
+        MATCHMAKER_STARTED = True
+        # varredura imediata (fila restaurada pode ter pares prontos) + periódica
+        asyncio.create_task(_casar_fila("texto"))
+        asyncio.create_task(_casar_fila("call"))
+        asyncio.create_task(_casamenteiro_task())
 
 
 
