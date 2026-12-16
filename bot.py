@@ -972,6 +972,68 @@ def _canais_sessao(info: dict, canal_ref) -> list:
 
 
 # ---------- Casamenteiro automático ----------
+async def _adotar_fila_legada():
+    """Preenche a origem de quem entrou na fila ANTES do cross-server existir.
+
+    Essas pessoas estão no banco com guild_id vazio, então o casamenteiro não
+    sabia de onde elas eram e pulava. Aqui o bot descobre sozinho em qual
+    servidor cada uma está (prioridade pro servidor de casa) e grava a origem —
+    a partir daí elas entram no match automático e no cross normalmente, sem
+    precisar sair e voltar da fila. Quem não está em nenhum servidor com o bot
+    sai da fila. Depois da primeira varredura bem-sucedida não sobra órfão,
+    então as chamadas seguintes não custam nada.
+    """
+    async with fila_lock:
+        orfaos = {
+            u
+            for fila in (fila_texto, fila_call)
+            for u in fila
+            if not fila_origem.get(u)
+        }
+    if not orfaos:
+        return
+    achados: dict[int, int | None] = {}
+    guilds = sorted(bot.guilds, key=lambda g: 0 if g.id == config.HOME_GUILD_ID else 1)
+    for u in orfaos:
+        achados[u] = None
+        for g in guilds:
+            m = g.get_member(u)
+            if m is None:
+                try:
+                    m = await g.fetch_member(u)
+                except Exception:
+                    m = None
+            if m is not None:
+                achados[u] = g.id
+                break
+    adotados = removidos = 0
+    async with fila_lock:
+        for u, gid in achados.items():
+            if fila_origem.get(u):
+                continue  # resolvido nesse meio tempo (ex.: re-entrou na fila)
+            if gid:
+                fila_origem[u] = gid
+                for tipo, fila in (("texto", fila_texto), ("call", fila_call)):
+                    if u in fila:
+                        db.fila_add(tipo, u, gid)  # REPLACE: atualiza a origem
+                adotados += 1
+            else:
+                saiu = False
+                for tipo, fila in (("texto", fila_texto), ("call", fila_call)):
+                    if u in fila:
+                        fila.discard(u)
+                        db.fila_remove(tipo, u)
+                        saiu = True
+                if saiu:
+                    removidos += 1
+    if adotados or removidos:
+        print(
+            f"[casamenteiro] fila legada: {adotados} adotado(s) com origem, "
+            f"{removidos} removido(s) por não estar em nenhum servidor",
+            flush=True,
+        )
+
+
 # Casa quem JÁ está na fila sem precisar de clique novo: cobre reinício do bot,
 # edição de perfil/gênero com a pessoa na fila, e pares cross que se tornaram
 # possíveis depois que cada um entrou na fila no seu server.
@@ -1068,6 +1130,7 @@ async def _casamenteiro_task():
     while True:
         await asyncio.sleep(45)
         try:
+            await _adotar_fila_legada()  # custo zero quando não há órfão
             await _casar_fila("texto")
             await _casar_fila("call")
         except Exception as e:
@@ -1759,9 +1822,18 @@ async def on_ready():
     global MATCHMAKER_STARTED
     if not MATCHMAKER_STARTED:
         MATCHMAKER_STARTED = True
-        # varredura imediata (fila restaurada pode ter pares prontos) + periódica
-        asyncio.create_task(_casar_fila("texto"))
-        asyncio.create_task(_casar_fila("call"))
+
+        # adota a fila legada primeiro, depois varre (ordem importa: a adoção
+        # é o que deixa o pessoal antigo visível pro casamenteiro)
+        async def _primeira_varredura():
+            try:
+                await _adotar_fila_legada()
+            except Exception as e:
+                print(f"[casamenteiro] erro na adoção da fila legada: {e}", flush=True)
+            await _casar_fila("texto")
+            await _casar_fila("call")
+
+        asyncio.create_task(_primeira_varredura())
         asyncio.create_task(_casamenteiro_task())
 
 
