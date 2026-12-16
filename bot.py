@@ -1632,13 +1632,20 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
     if not content and not files:
         return
     try:
+        # Monta só o que existe: passar files=None explode no discord.py
+        # (TypeError) — era isso que fazia mensagens SÓ de texto sumirem
+        # no espelho enquanto áudio/foto/vídeo chegavam normalmente.
+        extras = {}
+        if content:
+            extras["content"] = content
+        if files:
+            extras["files"] = files
         sent = await web.send(
-            content=content or None,
-            files=files or None,
             username=(message.author.display_name or "?")[:80],
             avatar_url=message.author.display_avatar.url,
             allowed_mentions=discord.AllowedMentions.none(),
             wait=True,
+            **extras,
         )
         info["msgmap"][message.id] = (dest_id, sent.id)
         if len(info["msgmap"]) > 2000:
