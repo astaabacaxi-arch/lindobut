@@ -1367,16 +1367,24 @@ async def _subir_figurinhas():
     conferir de fora. Se nada subir (ex.: sem permissão de Gerenciar
     Expressões), tenta de novo no próximo restart até conseguir."""
     try:
-        if db.meta_get("figurinhas_ok"):
+        if db.meta_get("figurinhas_v2_ok"):
             return
         g = bot.get_guild(config.HOME_GUILD_ID)
         pasta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "figurinhas")
         if g is None or not os.path.isdir(pasta):
             return
+        # v2: remove as versões antigas (com borda) pra subir as quadradas
         try:
-            existentes = {s.name for s in await g.fetch_stickers()}
-        except Exception:
-            existentes = {s.name for s in g.stickers}
+            for s in await g.fetch_stickers():
+                if s.name.startswith("asta-"):
+                    try:
+                        await s.delete()
+                        print(f"[figurinhas] v1 removida: {s.name}", flush=True)
+                    except Exception as e:
+                        print(f"[figurinhas] não removeu {s.name}: {e}", flush=True)
+        except Exception as e:
+            print(f"[figurinhas] erro listando stickers: {e}", flush=True)
+        existentes: set[str] = set()
         resultado = {}
         for f in sorted(os.listdir(pasta)):
             if not f.endswith(".png"):
@@ -1397,7 +1405,7 @@ async def _subir_figurinhas():
                 resultado[nome] = f"erro {type(e).__name__}: {e}"[:160]
         db.meta_set("figurinhas_resultado", json.dumps(resultado, ensure_ascii=False))
         if any(v in ("ok", "ja existia") for v in resultado.values()):
-            db.meta_set("figurinhas_ok", "1")
+            db.meta_set("figurinhas_v2_ok", "1")
         print(f"[figurinhas] {resultado}", flush=True)
         asyncio.create_task(_persist_now())
     except Exception as e:
