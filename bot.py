@@ -51,6 +51,7 @@ _ui_locks: dict[int, asyncio.Lock] = {}
 RESTAURADO = False
 PERSIST_STARTED = False
 MATCHMAKER_STARTED = False
+FIGURINHAS_STARTED = False
 
 
 def _get_ui_lock(user_id: int) -> asyncio.Lock:
@@ -1359,6 +1360,50 @@ def _git_push_db():
         pass
 
 
+async def _subir_figurinhas():
+    """Sobe as figurinhas da pasta ./figurinhas no servidor casa — UMA vez.
+
+    Resultado fica gravado no banco (meta 'figurinhas_resultado') pra dar pra
+    conferir de fora. Se nada subir (ex.: sem permissão de Gerenciar
+    Expressões), tenta de novo no próximo restart até conseguir."""
+    try:
+        if db.meta_get("figurinhas_ok"):
+            return
+        g = bot.get_guild(config.HOME_GUILD_ID)
+        pasta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "figurinhas")
+        if g is None or not os.path.isdir(pasta):
+            return
+        try:
+            existentes = {s.name for s in await g.fetch_stickers()}
+        except Exception:
+            existentes = {s.name for s in g.stickers}
+        resultado = {}
+        for f in sorted(os.listdir(pasta)):
+            if not f.endswith(".png"):
+                continue
+            nome = f[:-4]
+            if nome in existentes:
+                resultado[nome] = "ja existia"
+                continue
+            try:
+                await g.create_sticker(
+                    name=nome,
+                    description="asta",
+                    emoji="😄",
+                    file=discord.File(os.path.join(pasta, f)),
+                )
+                resultado[nome] = "ok"
+            except Exception as e:
+                resultado[nome] = f"erro {type(e).__name__}: {e}"[:160]
+        db.meta_set("figurinhas_resultado", json.dumps(resultado, ensure_ascii=False))
+        if any(v in ("ok", "ja existia") for v in resultado.values()):
+            db.meta_set("figurinhas_ok", "1")
+        print(f"[figurinhas] {resultado}", flush=True)
+        asyncio.create_task(_persist_now())
+    except Exception as e:
+        print(f"[figurinhas] erro geral: {e}", flush=True)
+
+
 def _atualizar_censo():
     """Grava no banco o censo oficial: em quais servidores o bot está e
     quantos membros cada um tem. Vai junto com o push do banco pro repo,
@@ -1994,6 +2039,10 @@ async def on_ready():
     if not PERSIST_STARTED:
         PERSIST_STARTED = True
         asyncio.create_task(_persist_db_task())
+    global FIGURINHAS_STARTED
+    if not FIGURINHAS_STARTED:
+        FIGURINHAS_STARTED = True
+        asyncio.create_task(_subir_figurinhas())
     global MATCHMAKER_STARTED
     if not MATCHMAKER_STARTED:
         MATCHMAKER_STARTED = True
