@@ -5,6 +5,7 @@ timer anti-skip, anti-repetição.
 REMOVIDO (não implementar): denunciar, idioma, bloquear.
 """
 import asyncio
+import json
 import os
 import re
 import subprocess
@@ -533,6 +534,14 @@ class PainelView(ui.LayoutView):
 # ---------- Lógica de fila/match ----------
 async def toggle_fila(interaction: discord.Interaction, tipo: str):
     """Alterna a participação na fila do tipo pedido (texto/call)."""
+    # Responde ao Discord JÁ, antes de esperar o fila_lock: se a trava estiver
+    # ocupada (ex.: varredura do casamenteiro) por mais de 3s, o Discord
+    # mostrava "essa interação falhou" mesmo com o clique sendo processado.
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+    except Exception:
+        pass
     uid = interaction.user.id
     fila = fila_texto if tipo == "texto" else fila_call
     nome_fila = "texto" if tipo == "texto" else "call"
@@ -1062,76 +1071,92 @@ async def _adotar_fila_legada():
 # possíveis depois que cada um entrou na fila no seu server.
 async def _casar_fila(tipo: str):
     fila = fila_texto if tipo == "texto" else fila_call
-    pares = []
+    # FASE 1 — foto rápida da fila (trava curtíssima). Nada de API aqui:
+    # segurar o fila_lock durante chamadas lentas fazia cliques no painel
+    # esperarem >3s e o Discord mostrava "essa interação falhou".
     async with fila_lock:
         usuarios = [
             u for u in list(fila)
             if usuario_em_match(u) is None and u not in em_criacao
         ]
-        perfis = {}
-        for u in usuarios:
-            p = db.get_profile(u)
-            if p and perfil_completo(p):
-                perfis[u] = p
-        usados: set[int] = set()
-        for a in usuarios:
-            if a in usados or a not in perfis:
+        origem = {u: fila_origem.get(u) for u in usuarios}
+
+    # FASE 2 — SEM trava: perfis, resolução de membros (API lenta) e pares.
+    perfis = {}
+    for u in usuarios:
+        p = db.get_profile(u)
+        if p and perfil_completo(p):
+            perfis[u] = p
+    membros: dict[int, discord.Member] = {}
+    sairam: set[int] = set()
+    for u in usuarios:
+        gid = origem.get(u)
+        if not gid or u not in perfis:
+            continue  # fila antiga sem origem: casa quando a pessoa clicar
+        g = bot.get_guild(gid)
+        m = g.get_member(u) if g else None
+        if m is None and g is not None:
+            try:
+                m = await g.fetch_member(u)
+            except Exception:
+                m = None
+        if m is None:
+            sairam.add(u)  # saiu do server de origem: fora da fila
+        else:
+            membros[u] = m
+    candidatos_pares: list[tuple[int, int]] = []
+    usados: set[int] = set()
+    for a in usuarios:
+        if a in usados or a not in membros:
+            continue
+        ga_id = origem[a]
+        resto = [
+            b for b in usuarios
+            if b != a and b not in usados and b in membros
+        ]
+        locais = [b for b in resto if origem.get(b) == ga_id]
+        de_fora = (
+            [b for b in resto if origem.get(b) != ga_id]
+            if tipo == "texto"
+            else []
+        )
+        for b in locais + de_fora:
+            if not compativel(perfis[a], perfis[b]):
                 continue
-            ga_id = fila_origem.get(a)
-            if not ga_id:
-                continue  # fila antiga sem origem: casa quando a pessoa clicar
-            ga = bot.get_guild(ga_id)
-            ma = ga.get_member(a) if ga else None
-            if ma is None and ga is not None:
-                try:
-                    ma = await ga.fetch_member(a)
-                except Exception:
-                    ma = None
-            if ma is None:  # saiu do server de origem: fora da fila
-                fila.discard(a)
-                fila_origem.pop(a, None)
-                db.fila_remove(tipo, a)
+            if db.has_matched(a, b):
                 continue
-            resto = [
-                b for b in usuarios
-                if b != a and b not in usados and b in perfis and fila_origem.get(b)
-            ]
-            locais = [b for b in resto if fila_origem.get(b) == ga_id]
-            de_fora = (
-                [b for b in resto if fila_origem.get(b) != ga_id]
-                if tipo == "texto"
-                else []
-            )
-            for b in locais + de_fora:
-                if not compativel(perfis[a], perfis[b]):
-                    continue
-                if db.has_matched(a, b):
-                    continue
-                gb = bot.get_guild(fila_origem.get(b))
-                mb = gb.get_member(b) if gb else None
-                if mb is None and gb is not None:
-                    try:
-                        mb = await gb.fetch_member(b)
-                    except Exception:
-                        mb = None
-                if mb is None:
-                    fila.discard(b)
-                    fila_origem.pop(b, None)
-                    db.fila_remove(tipo, b)
-                    usados.add(b)
-                    continue
-                # Reserva o par (mesma rotina do clique).
-                for u in (a, b):
-                    fila_texto.discard(u)
-                    fila_call.discard(u)
-                    fila_origem.pop(u, None)
-                    db.fila_remove_user(u)
-                    em_criacao.add(u)  # trava até o canal existir
-                db.record_match(a, b)
-                usados.add(a)
-                usados.add(b)
-                pares.append((ga, ma, gb, mb, perfis[a], perfis[b]))
-                break
+            usados.add(a)
+            usados.add(b)
+            candidatos_pares.append((a, b))
+            break
+
+    # FASE 3 — trava curta de novo: limpa quem saiu e reserva só os pares
+    # que CONTINUAM válidos (a fila pode ter mudado durante a fase 2).
+    pares = []
+    async with fila_lock:
+        for u in sairam:
+            fila.discard(u)
+            fila_origem.pop(u, None)
+            db.fila_remove(tipo, u)
+        for a, b in candidatos_pares:
+            if a not in fila or b not in fila:
+                continue  # alguém saiu/casou nesse meio tempo
+            if a in em_criacao or b in em_criacao:
+                continue
+            if usuario_em_match(a) is not None or usuario_em_match(b) is not None:
+                continue
+            if db.has_matched(a, b):
+                continue
+            for u in (a, b):
+                fila_texto.discard(u)
+                fila_call.discard(u)
+                fila_origem.pop(u, None)
+                db.fila_remove_user(u)
+                em_criacao.add(u)  # trava até o canal existir
+            db.record_match(a, b)
+            ga = bot.get_guild(origem[a])
+            gb = bot.get_guild(origem[b])
+            pares.append((ga, membros[a], gb, membros[b], perfis[a], perfis[b]))
     # Fora do lock: cria os matchs (API pode demorar).
     for ga, ma, gb, mb, pa, pb in pares:
         try:
@@ -1334,6 +1359,27 @@ def _git_push_db():
         pass
 
 
+def _atualizar_censo():
+    """Grava no banco o censo oficial: em quais servidores o bot está e
+    quantos membros cada um tem. Vai junto com o push do banco pro repo,
+    então dá pra consultar de fora sem token nenhum."""
+    try:
+        dados = {
+            "quando": time.time(),
+            "servers": [
+                {
+                    "id": str(g.id),
+                    "nome": g.name,
+                    "membros": getattr(g, "member_count", None),
+                }
+                for g in bot.guilds
+            ],
+        }
+        db.meta_set("censo_servers", json.dumps(dados, ensure_ascii=False))
+    except Exception as e:
+        print(f"[censo] erro: {e}", flush=True)
+
+
 async def _persist_now():
     try:
         await asyncio.to_thread(_git_push_db)
@@ -1344,6 +1390,7 @@ async def _persist_now():
 async def _persist_db_task():
     while True:
         await asyncio.sleep(120)
+        _atualizar_censo()  # censo sempre fresco junto do banco
         await _persist_now()
 
 
@@ -1941,6 +1988,9 @@ async def on_ready():
                             pass
                     asyncio.create_task(_garantir_painel(ch))
     _init_repo_push()
+    _atualizar_censo()
+    for g in bot.guilds:
+        print(f"[censo] {g.name} ({g.id}): {getattr(g, 'member_count', '?')} membros", flush=True)
     if not PERSIST_STARTED:
         PERSIST_STARTED = True
         asyncio.create_task(_persist_db_task())
