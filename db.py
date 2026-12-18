@@ -61,6 +61,12 @@ def init_db() -> None:
                 ended INTEGER NOT NULL DEFAULT 0
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
         # migrações leves (bancos antigos ganham as colunas novas)
         for stmt in (
             "ALTER TABLE fila ADD COLUMN guild_id TEXT",
@@ -70,6 +76,19 @@ def init_db() -> None:
                 conn.execute(stmt)
             except sqlite3.OperationalError:
                 pass  # coluna já existe
+
+
+def meta_set(key: str, value: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
+        )
+
+
+def meta_get(key: str) -> str | None:
+    with _connect() as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
 
 
 def get_profile(user_id: int | str) -> dict[str, Any] | None:
