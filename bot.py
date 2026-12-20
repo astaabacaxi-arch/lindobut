@@ -16,6 +16,7 @@ from discord.components import MediaGalleryItem
 
 import config
 import db
+from antiflood import AntiFlood
 
 db.init_db()
 
@@ -1706,6 +1707,7 @@ LINK_RE = re.compile(
 )
 LIMITE_CHARS = 200   # mensagem normal fica até200 caracteres
 LIMITE_LINHAS = 5    # spam vertical (a/a/a/...) morre acima de5 linhas
+anti_flood = AntiFlood(limite=5, janela=5, cooldown=10)
 
 
 def violacoes_filtro(conteudo: str) -> list:
@@ -1856,12 +1858,15 @@ async def on_message(message: discord.Message):
     if message.guild.id != config.HOME_GUILD_ID and not _canal_de_match(message.channel):
         return
     motivos = violacoes_filtro(message.content or "")
+    # O anti-flood é exclusivo do servidor do dono; não afeta outros servidores.
+    if message.guild.id == 1580306188665622793 and anti_flood.bloqueada(message.channel.id, message.author.id):
+        motivos.append("flood")
     if motivos:
         try:
             await message.delete()
             print(f"[filtro] {','.join(motivos)} apagado: {message.author} em #{message.channel}", flush=True)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            pass
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+            print(f"[filtro] não foi possível apagar mensagem em #{message.channel}: {e}", flush=True)
         return  # mensagem barrada não é espelhada
 
     # Match cross: replica a mensagem no canal do outro server.
