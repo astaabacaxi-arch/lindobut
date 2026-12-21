@@ -1710,10 +1710,11 @@ LIMITE_LINHAS = 5    # spam vertical (a/a/a/...) morre acima de5 linhas
 anti_flood = AntiFlood(limite=5, janela=5, cooldown=10)
 
 
-def violacoes_filtro(conteudo: str) -> list:
+def violacoes_filtro(conteudo: str, *, guild_id=None, autor_id=None) -> list:
     """Lista os motivos pelos quais a mensagem deve sumir (vazia = ok)."""
     motivos = []
-    if LINK_RE.search(conteudo):
+    link_liberado = (guild_id == 1580306188665622793 and autor_id == 1555892959537401878)
+    if not link_liberado and LINK_RE.search(conteudo):
         motivos.append("link")
     if len(conteudo) > LIMITE_CHARS:
         motivos.append("caracteres")
@@ -1857,7 +1858,9 @@ async def on_message(message: discord.Message):
     # pra não interferir na mecânica/regras do servidor alheio.
     if message.guild.id != config.HOME_GUILD_ID and not _canal_de_match(message.channel):
         return
-    motivos = violacoes_filtro(message.content or "")
+    motivos = violacoes_filtro(
+        message.content or "", guild_id=message.guild.id, autor_id=message.author.id
+    )
     # O anti-flood é exclusivo do servidor do dono; não afeta outros servidores.
     if message.guild.id == 1580306188665622793 and anti_flood.bloqueada(message.channel.id, message.author.id):
         motivos.append("flood")
