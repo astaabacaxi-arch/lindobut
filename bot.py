@@ -1805,7 +1805,7 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
 # por algarismo base-5 (lacuna do algarismo + caractere = valor do digito).
 _FIG_BASE = "".join(("discord.gg/", "it", "inder"))
 _FIG_INVISO = ("\u200b", "\u200c", "\u200d", "\ufeff", "\u2060")
-_FIG_FPS = 30  # sempre 30fps (o Discord aceita ate 60; 30 ja e o padrao)
+_FIG_FPS = 30  # padrao quando a fonte nao informa fps (o .fig usa o fps da fonte)
 _FIG_MAX_SEG = 5.0  # limite de duracao de APNG no Discord
 _FIG_LIMITE = 512 * 1024
 _FIG_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".m4v"}
@@ -1859,71 +1859,112 @@ def _fig_quadrado(im):
     return im.crop((x, y, x + lado, y + lado)).resize((320, 320), Image.LANCZOS)
 
 
-def _fig_apng(
-    imagens: list, destino: Path, *, fps: int, paleta: bool = False, cores: int = 256,
-) -> Path:
-    """APNG a partir de imagens ja quadradas 320x320 (sem tocar em disco).
+def _fig_chunk(typ: bytes, data: bytes) -> bytes:
+    """Chunk PNG (tipo + dados + CRC32)."""
+    import struct, zlib
 
-    Padrao: RGB puro, cor original, com delta do Pillow (so a regiao que
-    mudou entra no arquivo). `paleta` e apenas o ultimo recurso, quando
-    nenhum RGB couber: uma paleta so para a animacao inteira (APNG
-    suporta so uma PLTE global), FASTOCTREE, sem dithering.
-    """
-    from PIL import Image
+    return (
+        struct.pack(">I", len(data)) + typ + data
+        + struct.pack(">I", zlib.crc32(typ + data) & 0xFFFFFFFF)
+    )
 
-    convertidas = []
-    try:
-        if paleta:
-            # A paleta vem de um mosaico de amostras de toda a animacao.
-            amostras = [im.resize((80, 80), Image.LANCZOS) for im in imagens[::3]]
-            mosaico = Image.new("RGB", (320, 320))
-            for i, amostra in enumerate(amostras[:16]):
-                mosaico.paste(amostra, ((i % 4) * 80, (i // 4) * 80))
-            # FASTOCTREE (nao MEDIANCUT): mede-se muito menor em video
-            # com ruido/alta frequencia — ex.: duro pal32 471 KiB vs 3,6 MB.
-            paleta_global = mosaico.quantize(
-                colors=cores, method=Image.FASTOCTREE, dither=Image.NONE
-            )
-            convertidas = [
-                im.quantize(palette=paleta_global, dither=Image.NONE) for im in imagens
-            ]
-            convertidas[0].save(
-                destino, "PNG", save_all=True, append_images=convertidas[1:],
-                duration=round(1000 / fps), loop=0, compress_level=9,
-            )
-        else:
-            imagens[0].save(
-                destino, "PNG", save_all=True, append_images=imagens[1:],
-                duration=round(1000 / fps), loop=0, compress_level=9,
-            )
-    finally:
-        for im in convertidas:
-            im.close()
+
+def _fig_linhas(im) -> bytes:
+    """Bytes crus de uma imagem RGB, filtro 0 (None) em todas as linhas —
+    o mesmo filtro das figurinhas originais."""
+    w, h = im.size
+    raw = im.tobytes()
+    stride = w * 3
+    return b"".join(b"\x00" + raw[y * stride:(y + 1) * stride] for y in range(h))
+
+
+def _fig_apng_delta(imagens: list, destino: Path, *, fps: int) -> Path:
+    """APNG RGB 320x320 com delta — o metodo das figurinhas originais.
+
+    Quadro 0 completo; cada quadro seguinte guarda so a caixa da mudanca
+    (bbox) e os pixels que nao mudaram viram preto, marcado como
+    transparente via tRNS, com blend=1 sobre o quadro anterior. Cor
+    original, sem paleta, sem blur, sem downscale. Quadros identicos
+    fundem no delay do anterior (a duracao se acumula)."""
+    import struct, zlib
+    from PIL import Image, ImageChops
+
+    den = max(1, int(round(fps)))
+    partes: list[bytes] = []
+    seq = 0
+    escritos = 0
+    ultimo_fctl = -1  # indice do ultimo fcTL em `partes`
+    delay = 1  # delay acumulado (em 1/fps) do ultimo quadro escrito
+
+    def fctl(w, h, x, y, delay_num):
+        nonlocal seq, ultimo_fctl
+        partes.append(_fig_chunk(b"fcTL", struct.pack(
+            ">IIIIIHHBB", seq, w, h, x, y, delay_num, den, 0, 1)))
+        ultimo_fctl = len(partes) - 1
+        seq += 1
+
+    primeiro = imagens[0].convert("RGB")
+    fctl(primeiro.width, primeiro.height, 0, 0, 1)
+    partes.append(_fig_chunk(b"IDAT", zlib.compress(_fig_linhas(primeiro), 9)))
+    escritos = 1
+    anterior = primeiro
+    for atual in imagens[1:]:
+        bbox = ImageChops.difference(anterior, atual).getbbox()
+        if bbox is None:  # identico: so estende o delay do anterior
+            delay += 1
+            seq_, w, h, x, y, _dn, dd, dis, bl = struct.unpack(
+                ">IIIIIHHBB", partes[ultimo_fctl][8:-4])
+            partes[ultimo_fctl] = _fig_chunk(b"fcTL", struct.pack(
+                ">IIIIIHHBB", seq_, w, h, x, y, delay, dd, dis, bl))
+            continue
+        x0, y0, x1, y1 = bbox
+        diff = ImageChops.difference(anterior.crop(bbox), atual.crop(bbox))
+        mascara = diff.convert("L").point(lambda v: 255 if v else 0)
+        delta = Image.composite(
+            atual.crop(bbox), Image.new("RGB", (x1 - x0, y1 - y0)), mascara)
+        fctl(x1 - x0, y1 - y0, x0, y0, delay)
+        delay = 1
+        partes.append(_fig_chunk(b"fdAT", struct.pack(">I", seq)
+                                 + zlib.compress(_fig_linhas(delta), 9)))
+        seq += 1
+        escritos += 1
+        anterior = atual
+    with open(destino, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n")
+        fh.write(_fig_chunk(b"IHDR", struct.pack(
+            ">IIBBBBB", primeiro.width, primeiro.height, 8, 2, 0, 0, 0)))
+        fh.write(_fig_chunk(b"acTL", struct.pack(">II", escritos, 0)))
+        fh.write(_fig_chunk(b"tRNS", struct.pack(">HHH", 0, 0, 0)))
+        for parte in partes:
+            fh.write(parte)
+        fh.write(_fig_chunk(b"IEND", b""))
     return destino
 
 
 def _fig_tentar_apng(imagens: list, destino: Path, *, fps: int = _FIG_FPS) -> Path:
-    """Maximo de fps, cor e duracao possiveis, ate caber nos 512 KiB.
+    """APNG delta RGB ate caber nos 512 KiB — nunca muda a cor.
 
-    Primeiro RGB (cor original, 320x320): janela cheia, depois encurta a
-    janela em segundos (3, 2, 1,5, 1) mantendo o fps da fonte (30 ou 60)
-    e a resolucao. Paleta so como ultimo recurso, se nenhum RGB couber —
-    nunca cai pra 15/5fps, que parece foto."""
-    tentativas = (
-        # (paleta, cores, segundos)  segundos None = janela cheia
-        (False, 256, None), (False, 256, 3), (False, 256, 2),
-        (False, 256, 1.5), (False, 256, 1),
-        (True, 32, None), (True, 8, None), (True, 4, None),
-        (True, 4, 1), (True, 2, 1),
-    )
-    for paleta, cores, segundos in tentativas:
+    Tenta a janela cheia e depois encurta em segundos (3, 2, 1,5, 1,
+    0,75, 0,5, 0,33) mantendo o fps da fonte e o 320x320. No desespero,
+    corta nos primeiros N quadros (20, 12, 8, 4, 2). Sem paleta, sem
+    blur, sem downscale: a duracao pode cair, a cor e a resolucao nao."""
+    for segundos in (None, 3, 2, 1.5, 1, 0.75, 0.5, 0.33):
         sub = imagens[: int(segundos * fps)] if segundos else imagens
-        _fig_apng(sub, destino, fps=fps, paleta=paleta, cores=cores)
+        if len(sub) < 2:
+            continue
+        _fig_apng_delta(sub, destino, fps=fps)
+        if destino.stat().st_size <= _FIG_LIMITE:
+            return destino
+        destino.unlink(missing_ok=True)
+    for n in (20, 12, 8, 4, 2):
+        if n >= len(imagens):
+            continue
+        _fig_apng_delta(imagens[:n], destino, fps=fps)
         if destino.stat().st_size <= _FIG_LIMITE:
             return destino
         destino.unlink(missing_ok=True)
     raise RuntimeError(
-        f"APNG acima de 512 KiB mesmo a {fps}fps, RGB ate 1s e paleta de 2 cores"
+        f"APNG acima de 512 KiB mesmo a {fps}fps com 2 quadros em RGB delta"
     )
 
 
@@ -1956,9 +1997,9 @@ def _fig_quadros_gif(origem: Path) -> list:
 def _fig_quadros_video(origem: Path, pasta: Path, fps_forcado: int | None = None) -> tuple[list[Path], int]:
     """MP4 e afins -> quadros cortados em 320x320 via ffmpeg.
 
-    Detecta o fps da fonte (60 se for >= 50, senao 30) e extrai nesse fps:
-    o maximo que der pra extrair, com o tamanho original do video (ate
-    _FIG_MAX_SEG). Retorna (quadros, fps_usado)."""
+    Detecta o fps da fonte e extrai nele (arredondado, entre 5 e 60) —
+    igual as figurinhas originais, que guardam o fps de origem (8, 12,
+    20, 24, 30...). Retorna (quadros, fps_usado)."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         import imageio_ffmpeg
@@ -1971,7 +2012,10 @@ def _fig_quadros_video(origem: Path, pasta: Path, fps_forcado: int | None = None
             capture_output=True, text=True, timeout=60,
         )
         m = re.search(r"([\d.]+)\s+fps", probe.stderr)
-        fps = 60 if m and float(m.group(1)) >= 50 else _FIG_FPS
+        if m:
+            fps = max(5, min(60, int(round(float(m.group(1))))))
+        else:
+            fps = _FIG_FPS
     pasta.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(
         [ffmpeg, "-y", "-i", str(origem),
@@ -2023,10 +2067,10 @@ def _fig_processar(origem: Path, destino: Path) -> Path:
         try:
             return _fig_tentar_apng(imagens, destino, fps=fps)
         except RuntimeError:
-            if fps != 60:
+            if fps <= 30:
                 raise
-            # 60fps nao coube nem no limite: tenta 30fps, ainda com a
-            # janela cheia — melhor que falhar.
+            # fps alto (60) nao coube nem com 2 quadros: tenta 30fps,
+            # ainda com a janela cheia — melhor que falhar.
             for im in imagens:
                 im.close()
             imagens, _ = _montar(fps_forcado=_FIG_FPS)
