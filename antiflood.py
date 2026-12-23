@@ -1,8 +1,3 @@
-"""Anti-flood em memória: velocidade, repetição, palavra em loop e flood em grupo.
-
-Não depende do discord.py. Para cada mensagem, `avaliar` devolve o motivo para
-apagá-la ("" = mensagem ok). Só apaga: ninguém é silenciado ou punido.
-"""
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
@@ -10,17 +5,16 @@ import re
 import time
 import unicodedata
 
-# Letras cirílicas/gregas idênticas às latinas, usadas para burlar filtro.
+
 _SOSIAS = str.maketrans("аеорсухіјѕκοαν", "aeopcyxijskoav")
 _EMOJI_CUSTOM = re.compile(r"<a?:(\w+):\d+>")
 _LETRA_REPETIDA = re.compile(r"(.)\1+")
 _UNIDADE_REPETIDA = re.compile(r"(.+?)\1+")
-# Risadas já reduzidas por `_reduzir`: kkkk, kakaka, ksksks, hahaha, rsrs, aushaush.
+
 _RISADA = re.compile(r"k|k[as]|[as]k|h[aeiu]h?|[aeu]h|rs|(?=.*k.*k)[kasj]{3,}|(?=.*h)[aush]{3,}")
 
 
 def _limpar(texto):
-    """Minúsculas, sem acento, caractere invisível, sósia ou pontuação."""
     texto = _EMOJI_CUSTOM.sub(r" \1 ", texto)
     saida = []
     for ch in unicodedata.normalize("NFKD", texto).lower().translate(_SOSIAS):
@@ -35,23 +29,20 @@ def _limpar(texto):
 
 
 def _reduzir(texto):
-    """'oiiii' -> 'oi'; 'oioioi' -> 'oi'; 'kkkk' -> 'k'."""
     texto = _LETRA_REPETIDA.sub(r"\1", texto)
     inteiro = _UNIDADE_REPETIDA.fullmatch(texto)
     return inteiro.group(1) if inteiro else texto
 
 
 def assinatura(texto):
-    """Forma canônica: variações da mesma palavra/frase dão a mesma assinatura."""
     limpo = _limpar(texto)
-    if sum(ch.isalpha() for ch in limpo) >= 3:  # "spam 1", "spam 2" -> "spam"
+    if sum(ch.isalpha() for ch in limpo) >= 3:
         limpo = "".join(ch for ch in limpo if not ch.isdigit())
     palavras = dict.fromkeys(_reduzir(p) for p in limpo.split())
     return _reduzir("".join(palavras)) or texto.strip().lower()
 
 
 def em_loop(texto, minimo=8):
-    """True se uma única mensagem é quase só a mesma palavra repetida."""
     palavras = [_reduzir(p) for p in _limpar(texto).split()]
     if len(palavras) >= minimo:
         palavra, vezes = Counter(palavras).most_common(1)[0]
@@ -66,38 +57,37 @@ def em_loop(texto, minimo=8):
 class _Usuario:
     ritmo: deque = field(default_factory=deque)
     bloqueado_ate: float = 0.0
-    historico: deque = field(default_factory=lambda: deque(maxlen=60))  # (t, assinatura)
+    historico: deque = field(default_factory=lambda: deque(maxlen=60))
     visto: float = 0.0
 
 
 class AntiFlood:
-    # Cada regra: (máximo de mensagens permitidas, janela em segundos).
+
     RITMO = (5, 5)
     COOLDOWN = 10
-    REPETIDA = ((3, 60), (6, 600))    # mesma pessoa, mesma mensagem (rápido, devagar)
-    GRUPO = ((6, 30), (12, 300))      # várias pessoas, mesma mensagem, mesmo canal
+    REPETIDA = ((3, 60), (6, 600))
+    GRUPO = ((6, 30), (12, 300))
     SEMELHANCA = 0.85
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self._usuarios = {}
-        self._grupos = defaultdict(lambda: deque(maxlen=60))  # (canal, assinatura) -> (t, usuario)
+        self._grupos = defaultdict(lambda: deque(maxlen=60))
         self._proxima_limpeza = 0.0
 
     def avaliar(self, canal_id, usuario_id, texto, *, chave=None):
-        """`chave` identifica mensagem sem texto (figurinha, arquivo)."""
         agora = self.clock()
-        texto = texto[:300]  # custo limitado: comparar textos gigantes travaria o bot
+        texto = texto[:300]
         self._limpar_memoria(agora)
         u = self._usuarios.setdefault(usuario_id, _Usuario())
         u.visto = agora
         sig = assinatura(texto) if texto.strip() else (chave or "")
         copias = self._copias(u, sig, agora) if sig else []
-        # Tentativas barradas também contam: insistir não "zera" o limite.
+
         if sig:
             u.historico.append((agora, sig))
 
-        folga = 2 if _RISADA.fullmatch(sig) else 1  # risada repete naturalmente
+        folga = 2 if _RISADA.fullmatch(sig) else 1
         motivo = ""
         if self._ritmo_estourou(u, agora):
             motivo = "flood"

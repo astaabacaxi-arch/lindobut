@@ -1,14 +1,9 @@
-"""
-Bot do Discord.
-Painel Components V2 (discord.py 2.6+), filas texto/call, canais privados,
-timer anti-skip, anti-repetição.
-REMOVIDO (não implementar): denunciar, idioma, bloquear.
-"""
 import asyncio
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -28,26 +23,23 @@ intents = discord.Intents.default()
 intents.guilds = True
 intents.guild_messages = True
 intents.voice_states = True
-intents.message_content = True  # necessário pra ler mensagens (filtro de links)
+intents.message_content = True
 
 bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
 
 BANNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "banner.png")
 
-# Nome exibido no Discord, montado em pedaços de propósito: a busca de código
-# do GitHub indexa strings literais, e o dono não quer o bot encontrável lá.
-# NÃO trocar por uma string literal.
-NOME_BOT = "".join(("i", "T", "in", "der"))
+NOME_BOT = config.BOT_NOME
 
 fila_texto: set[int] = set()
 fila_call: set[int] = set()
-fila_origem: dict[int, int] = {}  # user_id -> guild_id de onde entrou na fila
+fila_origem: dict[int, int] = {}
 cooldowns: dict[int, float] = {}
-matches_ativos: dict[int, dict] = {}  # text_channel_id -> info (cross: 2 chaves -> mesmo info)
-# Usuários com match RESERVADO cujo canal ainda está sendo criado (a API demora
-# alguns segundos). Sem isso, nessa janela a pessoa não aparece em matches_ativos
-# e outro caminho (clique/casamenteiro) consegue casá-la de novo -> 2 chats.
+matches_ativos: dict[int, dict] = {}
+
+
+
 em_criacao: set[int] = set()
 fila_lock = asyncio.Lock()
 _last_click: dict[tuple[int, str], float] = {}
@@ -71,12 +63,11 @@ def _get_ui_lock(user_id: int) -> asyncio.Lock:
 
 
 def _debounce(user_id: int, key: str, window: float = 3.0) -> bool:
-    """Retorna True se o clique deve ser ignorado (muito rápido/repetido)."""
     now = time.monotonic()
     k = (user_id, key)
     last = _last_click.get(k)
     _last_click[k] = now
-    # limpeza oportunista
+
     if len(_last_click) > 2000:
         cutoff = now - 60
         for kk, ts in list(_last_click.items()):
@@ -88,20 +79,14 @@ def _debounce(user_id: int, key: str, window: float = 3.0) -> bool:
 
 
 async def _silent_ack(interaction: discord.Interaction):
-    """Reconhece a interação sem mostrar mensagem nova.
-
-    IMPORTANTE: em interações de componente, defer() sem thinking
-    aponta para a MENSAGEM DO PAINEL. Nunca chamar
-    delete_original_response() depois disso, senão apaga o painel.
-    """
     try:
         if not interaction.response.is_done():
-            # Em discord.py 2.6+, defer() sem thinking em componente envia DEFERRED_UPDATE_MESSAGE.
+
             await interaction.response.defer()
             return
     except Exception:
         pass
-    # fallback: thinking=True cria uma NOVA mensagem (type 5), segura para deletar.
+
     try:
         if not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True, thinking=True)
@@ -110,12 +95,11 @@ async def _silent_ack(interaction: discord.Interaction):
             msg = await interaction.followup.send("ok", ephemeral=True, wait=True)
             await msg.delete()
     except Exception:
-        # último recurso: não responder com delete_original_response() aqui.
+
         pass
 
 
 def _status_components(content: str) -> ui.LayoutView:
-    """Render every queue/status reply as a Components V2 card."""
     layout = ui.LayoutView(timeout=None)
     card = ui.Container(accent_color=config.ACCENT_COLOR)
     card.add_item(ui.TextDisplay(f"### {content or ''}"))
@@ -137,7 +121,6 @@ async def _delete_ephemeral(entry: dict):
 
 
 async def _replace_ephemeral(interaction: discord.Interaction, content: str = None):
-    """Mantém só uma resposta efêmera por usuário (substitui a anterior)."""
     uid = interaction.user.id
     content = (content or "").rstrip().rstrip(".")
     status_view = _status_components(str(content or ""))
@@ -185,8 +168,8 @@ def genero_emoji(genero: str) -> str:
     return GENERO_EMOJI.get(_normaliza_genero(genero), "🧑")
 
 
-# Mapeamento de preferência -> gêneros aceitos (inclui equivalências respeitosas).
-# "homens" inclui homem cis e homem trans; "mulheres" inclui mulher cis e mulher trans.
+
+
 PROCURANDO_MATCH = {
     "homens": {"homem", "homem trans"},
     "mulheres": {"mulher", "mulher trans"},
@@ -194,7 +177,7 @@ PROCURANDO_MATCH = {
     "pessoas agênero": {"agênero"},
     "pessoas de gênero fluido": {"gênero fluido"},
     "todo mundo": {"homem", "mulher", "homem trans", "mulher trans", "não-binário", "agênero", "gênero fluido"},
-    # compatibilidade com valores antigos
+
     "Todos": {"homem", "mulher", "homem trans", "mulher trans", "não-binário", "agênero", "gênero fluido",
               "Masculino", "Feminino", "Não-binário"},
     "Masculino": {"homem", "homem trans", "Masculino"},
@@ -209,7 +192,6 @@ def sanitize_nome(s: str) -> str:
 
 
 def _procurando_lista(valor) -> list[str]:
-    """Aceita string (novo formato csv ou valor antigo) e retorna lista normalizada."""
     if valor is None:
         return []
     if isinstance(valor, list):
@@ -217,12 +199,11 @@ def _procurando_lista(valor) -> list[str]:
     s = str(valor).strip()
     if not s:
         return []
-    # suporta csv ("homens,mulheres") e valor único antigo ("Masculino")
+
     return [p.strip() for p in s.split(",") if p.strip()]
 
 
 def _genero_aceito_por(preferencias: list[str], genero_alvo: str) -> bool:
-    """True se as preferências incluem o gênero alvo (com mapeamento respeitoso)."""
     if not preferencias:
         return False
     genero_alvo_norm = (genero_alvo or "").strip()
@@ -235,7 +216,7 @@ def _genero_aceito_por(preferencias: list[str], genero_alvo: str) -> bool:
             if genero_alvo_norm in allowed:
                 return True
         else:
-            # fallback: comparação direta (retrocompatibilidade)
+
             if pref_norm == genero_alvo_norm:
                 return True
     return False
@@ -273,7 +254,7 @@ def compativel(a: dict, b: dict) -> bool:
     a_genero = a.get("genero")
     b_genero = b.get("genero")
 
-    # compatibilidade mútua: A quer conhecer o gênero de B e B quer conhecer o gênero de A.
+
     if not _genero_aceito_por(a_proc, b_genero):
         return False
     if not _genero_aceito_por(b_proc, a_genero):
@@ -282,7 +263,6 @@ def compativel(a: dict, b: dict) -> bool:
 
 
 def perfil_bonito(p: dict) -> tuple[str, str]:
-    """Retorna (linha do nome com emoji, linha de detalhe) para o embed do match."""
     nome = (p.get("nome") or "").strip() or "usuário"
     idade = p.get("idade", "?")
     genero = _normaliza_genero(p.get("genero")) or "-"
@@ -290,14 +270,13 @@ def perfil_bonito(p: dict) -> tuple[str, str]:
 
 
 def usuario_em_match(uid: int) -> int | None:
-    """Retorna o channel_id do match ativo do usuário, se houver."""
     for ch_id, info in matches_ativos.items():
         if uid in (info.get("u1"), info.get("u2")):
             return ch_id
     return None
 
 
-# ---------- perfil (1 formulário) ----------
+
 _GENERO_OLD = {
     "Masculino": "homem",
     "Feminino": "mulher",
@@ -331,7 +310,6 @@ def _normaliza_procurando_lista(valor):
 
 
 def _age_select_options(default_value, *, min_age=14, max_age=30):
-    """Opções de idade (rolável)."""
     opts = []
     try:
         dv = int(default_value) if default_value not in (None, "", 0) else None
@@ -347,7 +325,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
         super().__init__()
         p = db.get_profile(user_id) or {}
 
-        # 1) gênero — Label (em cima) = nome curto; placeholder (dentro) = dica de toque.
+
         genero_atual = _normaliza_genero(p.get("genero"))
         genero_opts = [
             discord.SelectOption(label=g, value=g, default=(genero_atual == g))
@@ -362,7 +340,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
         )
         self.add_item(ui.Label(text="seu gênero", component=self.genero))
 
-        # 2) quem procura: pode marcar vários gêneros, mas pelo menos um é obrigatório.
+
         procurando_atual = _normaliza_procurando_lista(p.get("procurando"))
         procurando_opts = [
             discord.SelectOption(label=g, value=g, default=(g in procurando_atual))
@@ -377,7 +355,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
         )
         self.add_item(ui.Label(text="quem você procura", component=self.procurando))
 
-        # 3) sua idade
+
         self.idade = ui.Select(
             placeholder="toque pra selecionar sua idade",
             options=_age_select_options(p.get("idade"), min_age=14, max_age=30),
@@ -387,7 +365,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
         )
         self.add_item(ui.Label(text="sua idade", component=self.idade))
 
-        # 4) idade mínima
+
         self.idade_min = ui.Select(
             placeholder="toque pra selecionar",
             options=_age_select_options(p.get("idade_min"), min_age=14, max_age=30),
@@ -397,7 +375,7 @@ class PerfilModal(ui.Modal, title="seu perfil"):
         )
         self.add_item(ui.Label(text="idade mínima de quem você procura", component=self.idade_min))
 
-        # 5) idade máxima
+
         self.idade_max = ui.Select(
             placeholder="toque pra selecionar",
             options=_age_select_options(p.get("idade_max"), min_age=14, max_age=30),
@@ -442,13 +420,13 @@ class PerfilModal(ui.Modal, title="seu perfil"):
             interaction,
             "perfil pronto. agora é só entrar na fila.",
         )
-        # Se a pessoa já estava na fila, o perfil novo pode destravar um match
-        # na hora (ex.: mudou gênero/faixa de idade) — sem precisar sair e voltar.
+
+
         asyncio.create_task(_casar_fila("texto"))
         asyncio.create_task(_casar_fila("call"))
 
 
-# ---------- painel principal (Components V2) ----------
+
 class PainelRow1(ui.ActionRow):
     @ui.button(
         label="💬 fila de texto",
@@ -456,7 +434,7 @@ class PainelRow1(ui.ActionRow):
         style=discord.ButtonStyle.success,
     )
     async def fila_texto_btn(self, interaction: discord.Interaction, button: ui.Button):
-        # sem debounce: todo clique responde com o estado atual da fila
+
         await toggle_fila(interaction, "texto")
 
     @ui.button(
@@ -465,7 +443,7 @@ class PainelRow1(ui.ActionRow):
         style=discord.ButtonStyle.success,
     )
     async def fila_call_btn(self, interaction: discord.Interaction, button: ui.Button):
-        # sem debounce: todo clique responde com o estado atual da fila
+
         await toggle_fila(interaction, "call")
 
 
@@ -536,12 +514,11 @@ class PainelView(ui.LayoutView):
         self.add_item(container)
 
 
-# ---------- Lógica de fila/match ----------
+
 async def toggle_fila(interaction: discord.Interaction, tipo: str):
-    """Alterna a participação na fila do tipo pedido (texto/call)."""
-    # Responde ao Discord JÁ, antes de esperar o fila_lock: se a trava estiver
-    # ocupada (ex.: varredura do casamenteiro) por mais de 3s, o Discord
-    # mostrava "essa interação falhou" mesmo com o clique sendo processado.
+
+
+
     try:
         if not interaction.response.is_done():
             await interaction.response.defer()
@@ -551,10 +528,10 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
     fila = fila_texto if tipo == "texto" else fila_call
     nome_fila = "texto" if tipo == "texto" else "call"
 
-    match_info = None  # (outro_member, p_self, p_outro)
+    match_info = None
 
     async with fila_lock:
-        # Bloqueia quem já está em um match ativo OU com match sendo criado.
+
         canal_match = usuario_em_match(uid)
         if canal_match is not None or uid in em_criacao:
             await _replace_ephemeral(
@@ -563,7 +540,7 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             )
             return
 
-        # Já está na fila: só o botão "sair das filas" (vermelho) tira.
+
         if uid in fila:
             await _replace_ephemeral(
                 interaction,
@@ -571,7 +548,7 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             )
             return
 
-        # Entrando na fila: checa cooldown e perfil.
+
         agora = asyncio.get_event_loop().time()
         restante = cooldowns.get(uid, 0) - agora
         if restante > 0:
@@ -590,11 +567,11 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             )
             return
 
-        # Procura alguém compatível: PRIMEIRO no mesmo server; se não tiver,
-        # procura em outros servers (cross só pra texto — call não atravessa voz).
+
+
         gid = interaction.guild.id if interaction.guild else None
         candidatos = [c for c in fila if c != uid]
-        # origem None = fila antiga (pré-atualização): trata como local, igual antes
+
         locais = [c for c in candidatos if fila_origem.get(c) in (gid, None)]
         de_fora = (
             [c for c in candidatos if fila_origem.get(c) not in (None, gid)]
@@ -603,9 +580,9 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
         )
         for outro_id in locais + de_fora:
             if outro_id in em_criacao:
-                continue  # o match dessa pessoa já está sendo criado
+                continue
             if usuario_em_match(outro_id) is not None:
-                # Defesa: não casa com quem já está em match ativo.
+
                 fila.discard(outro_id)
                 fila_origem.pop(outro_id, None)
                 db.fila_remove(tipo, outro_id)
@@ -616,10 +593,10 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             if not compativel(p, outro_p):
                 continue
             if db.has_matched(uid, outro_id):
-                # esse par já deu match antes: só pode uma vez
+
                 continue
 
-            # MATCH encontrado: resolve o membro no server de ORIGEM dele.
+
             eh_cross = outro_id in de_fora
             guild_outro = (
                 bot.get_guild(fila_origem.get(outro_id)) if eh_cross else interaction.guild
@@ -636,7 +613,7 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
                 db.fila_remove(tipo, outro_id)
                 continue
 
-            # Remove ambos das duas filas para evitar dois matches simultâneos.
+
             fila_texto.discard(uid)
             fila_call.discard(uid)
             fila_texto.discard(outro_id)
@@ -646,14 +623,14 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             db.fila_remove_user(uid)
             db.fila_remove_user(outro_id)
             db.record_match(uid, outro_id)
-            # Reserva o par até o canal existir (ainda sob o lock).
+
             em_criacao.add(uid)
             em_criacao.add(outro_id)
             match_info = (outro, p, outro_p, guild_outro if eh_cross else None)
             break
 
         if match_info is None:
-            # Ninguém compatível agora: entra na fila.
+
             fila.add(uid)
             if gid:
                 fila_origem[uid] = gid
@@ -664,7 +641,7 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
             )
             return
 
-    # Fora do lock: cria o match (chamadas de API podem demorar).
+
     outro, p, outro_p, guild_cross = match_info
     nome_outro = (outro_p.get("nome") or getattr(outro, "display_name", "alguém")).strip()
     try:
@@ -674,7 +651,7 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
                 f"match com **{nome_outro}**. abre o canal privado.",
             )
         except Exception:
-            pass  # aviso efêmero falhou? segue o baile, o canal é o que importa
+            pass
         if guild_cross is not None:
             await criar_match_cross(
                 interaction.guild, interaction.user, guild_cross, outro, p, outro_p
@@ -691,14 +668,12 @@ async def toggle_fila(interaction: discord.Interaction, tipo: str):
         except Exception:
             pass
     finally:
-        # Canal criado (ou falhou): libera a reserva dos dois.
+
         em_criacao.discard(uid)
         em_criacao.discard(outro.id)
 
 
 def _ow(**kwargs) -> discord.PermissionOverwrite:
-    """Monta um PermissionOverwrite ignorando permissões que não existam
-    na versão instalada do discord.py (à prova de futuro)."""
     ow = discord.PermissionOverwrite()
     for nome, valor in kwargs.items():
         try:
@@ -709,22 +684,15 @@ def _ow(**kwargs) -> discord.PermissionOverwrite:
 
 
 def _perms_participante(tipo: str) -> discord.PermissionOverwrite:
-    """Permissões FIXAS dos dois participantes num canal privado de match.
-
-    Base copiada do @everyone do servidor casa: a pessoa conversa, manda
-    mensagem de voz e figurinha — e nada que possa bagunçar o servidor
-    onde o canal foi criado (sem anexos, tópicos, enquetes, TTS, menção
-    @everyone, vídeo, soundboard etc.). Igual em qualquer servidor.
-    """
     return _ow(
         view_channel=True,
-        # --- texto ---
-        send_messages=(tipo != "call"),  # na call, o texto é só leitura
+
+        send_messages=(tipo != "call"),
         read_message_history=True,
-        send_voice_messages=True,        # áudio liberado
-        embed_links=True,                # (links são apagados pelo filtro)
+        send_voice_messages=True,
+        embed_links=True,
         attach_files=False,
-        add_reactions=True,              # reagir com ❤️ faz parte da vibe
+        add_reactions=True,
         send_tts_messages=False,
         create_public_threads=False,
         create_private_threads=False,
@@ -734,7 +702,7 @@ def _perms_participante(tipo: str) -> discord.PermissionOverwrite:
         use_external_emojis=False,
         use_external_stickers=False,
         use_application_commands=False,
-        # --- voz ---
+
         connect=True,
         speak=True,
         use_voice_activation=True,
@@ -758,7 +726,7 @@ async def criar_match(
     n2 = (p2.get("nome") or getattr(u2, "display_name", "user")).strip()
     base_nome = f"{sanitize_nome(n1)} ᰔ {sanitize_nome(n2)}"
 
-    # Preenche o nome do perfil com o display_name do Discord (evita "desconhecido").
+
     p1 = dict(p1) if p1 else {}
     p2 = dict(p2) if p2 else {}
     if not (p1.get("nome") or "").strip():
@@ -766,8 +734,8 @@ async def criar_match(
     if not (p2.get("nome") or "").strip():
         p2["nome"] = getattr(u2, "display_name", "") or "usuário"
 
-    # @everyone escondido; os dois só enxergam. Texto: escrevem. Call: só falam no voice.
-    # Permissões fixas: o canal de match se comporta igual em qualquer servidor.
+
+
     user_perms = _perms_participante(tipo)
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -782,7 +750,7 @@ async def criar_match(
         ),
     }
 
-    # Nome com ᰔ; se o Discord rejeitar (ex.: espaço), cai pra hífen.
+
     nome_canal = base_nome[:90]
     try:
         canal_texto = await guild.create_text_channel(
@@ -812,7 +780,7 @@ async def criar_match(
                     overwrites=overwrites,
                 )
         except Exception:
-            # sem voz nao serve: apaga o texto pra nao deixar canal orfao
+
             try:
                 await canal_texto.delete()
             except Exception:
@@ -859,7 +827,7 @@ async def criar_match(
     emoji1 = genero_emoji(_normaliza_genero(p1.get("genero")) or "-")
     emoji2 = genero_emoji(_normaliza_genero(p2.get("genero")) or "-")
     duracao_txt = "1 hora" if tipo == "call" else f"{timer_min} minutos"
-    # card Components V2: menções DENTRO do card (nos nomes), sem ping separado
+
     com_banner = os.path.exists(BANNER)
     await canal_texto.send(
         view=MatchView(
@@ -887,8 +855,6 @@ async def criar_match_cross(
     p_a: dict,
     p_b: dict,
 ):
-    """Match de TEXTO entre servers diferentes: um canal privado em cada server,
-    espelhados por webhook. Call nunca é cross (voz não atravessa servers)."""
     p_a = dict(p_a) if p_a else {}
     p_b = dict(p_b) if p_b else {}
     if not (p_a.get("nome") or "").strip():
@@ -979,7 +945,7 @@ async def criar_match_cross(
     emoji_a = genero_emoji(_normaliza_genero(p_a.get("genero")) or "-")
     emoji_b = genero_emoji(_normaliza_genero(p_b.get("genero")) or "-")
     com_banner = os.path.exists(BANNER)
-    # Card por canal: menção só pra quem é DAQUELE server; o de fora vira nome em negrito.
+
     cards = (
         (canal_a, f"{emoji_a} <@{u_a.id}> • {det_a}", f"{emoji_b} **{n_b}** • {det_b}"),
         (canal_b, f"{emoji_a} **{n_a}** • {det_a}", f"{emoji_b} <@{u_b.id}> • {det_b}"),
@@ -997,7 +963,6 @@ async def criar_match_cross(
 
 
 def _canais_sessao(info: dict, canal_ref) -> list:
-    """Canais de texto da sessão: 1 (local) ou 2 (cross)."""
     if not info.get("cross"):
         return [canal_ref] if canal_ref else []
     canais = []
@@ -1008,18 +973,8 @@ def _canais_sessao(info: dict, canal_ref) -> list:
     return canais or ([canal_ref] if canal_ref else [])
 
 
-# ---------- Casamenteiro automático ----------
-async def _adotar_fila_legada():
-    """Preenche a origem de quem entrou na fila ANTES do cross-server existir.
 
-    Essas pessoas estão no banco com guild_id vazio, então o casamenteiro não
-    sabia de onde elas eram e pulava. Aqui o bot descobre sozinho em qual
-    servidor cada uma está (prioridade pro servidor de casa) e grava a origem —
-    a partir daí elas entram no match automático e no cross normalmente, sem
-    precisar sair e voltar da fila. Quem não está em nenhum servidor com o bot
-    sai da fila. Depois da primeira varredura bem-sucedida não sobra órfão,
-    então as chamadas seguintes não custam nada.
-    """
+async def _adotar_fila_legada():
     async with fila_lock:
         orfaos = {
             u
@@ -1047,12 +1002,12 @@ async def _adotar_fila_legada():
     async with fila_lock:
         for u, gid in achados.items():
             if fila_origem.get(u):
-                continue  # resolvido nesse meio tempo (ex.: re-entrou na fila)
+                continue
             if gid:
                 fila_origem[u] = gid
                 for tipo, fila in (("texto", fila_texto), ("call", fila_call)):
                     if u in fila:
-                        db.fila_add(tipo, u, gid)  # REPLACE: atualiza a origem
+                        db.fila_add(tipo, u, gid)
                 adotados += 1
             else:
                 saiu = False
@@ -1071,14 +1026,14 @@ async def _adotar_fila_legada():
         )
 
 
-# Casa quem JÁ está na fila sem precisar de clique novo: cobre reinício do bot,
-# edição de perfil/gênero com a pessoa na fila, e pares cross que se tornaram
-# possíveis depois que cada um entrou na fila no seu server.
+
+
+
 async def _casar_fila(tipo: str):
     fila = fila_texto if tipo == "texto" else fila_call
-    # FASE 1 — foto rápida da fila (trava curtíssima). Nada de API aqui:
-    # segurar o fila_lock durante chamadas lentas fazia cliques no painel
-    # esperarem >3s e o Discord mostrava "essa interação falhou".
+
+
+
     async with fila_lock:
         usuarios = [
             u for u in list(fila)
@@ -1086,7 +1041,7 @@ async def _casar_fila(tipo: str):
         ]
         origem = {u: fila_origem.get(u) for u in usuarios}
 
-    # FASE 2 — SEM trava: perfis, resolução de membros (API lenta) e pares.
+
     perfis = {}
     for u in usuarios:
         p = db.get_profile(u)
@@ -1097,7 +1052,7 @@ async def _casar_fila(tipo: str):
     for u in usuarios:
         gid = origem.get(u)
         if not gid or u not in perfis:
-            continue  # fila antiga sem origem: casa quando a pessoa clicar
+            continue
         g = bot.get_guild(gid)
         m = g.get_member(u) if g else None
         if m is None and g is not None:
@@ -1106,7 +1061,7 @@ async def _casar_fila(tipo: str):
             except Exception:
                 m = None
         if m is None:
-            sairam.add(u)  # saiu do server de origem: fora da fila
+            sairam.add(u)
         else:
             membros[u] = m
     candidatos_pares: list[tuple[int, int]] = []
@@ -1135,8 +1090,8 @@ async def _casar_fila(tipo: str):
             candidatos_pares.append((a, b))
             break
 
-    # FASE 3 — trava curta de novo: limpa quem saiu e reserva só os pares
-    # que CONTINUAM válidos (a fila pode ter mudado durante a fase 2).
+
+
     pares = []
     async with fila_lock:
         for u in sairam:
@@ -1145,7 +1100,7 @@ async def _casar_fila(tipo: str):
             db.fila_remove(tipo, u)
         for a, b in candidatos_pares:
             if a not in fila or b not in fila:
-                continue  # alguém saiu/casou nesse meio tempo
+                continue
             if a in em_criacao or b in em_criacao:
                 continue
             if usuario_em_match(a) is not None or usuario_em_match(b) is not None:
@@ -1157,12 +1112,12 @@ async def _casar_fila(tipo: str):
                 fila_call.discard(u)
                 fila_origem.pop(u, None)
                 db.fila_remove_user(u)
-                em_criacao.add(u)  # trava até o canal existir
+                em_criacao.add(u)
             db.record_match(a, b)
             ga = bot.get_guild(origem[a])
             gb = bot.get_guild(origem[b])
             pares.append((ga, membros[a], gb, membros[b], perfis[a], perfis[b]))
-    # Fora do lock: cria os matchs (API pode demorar).
+
     for ga, ma, gb, mb, pa, pb in pares:
         try:
             if ga.id == gb.id:
@@ -1172,7 +1127,7 @@ async def _casar_fila(tipo: str):
             print(f"[casamenteiro] match automático: {ma.id} x {mb.id} ({tipo})", flush=True)
         except Exception as e:
             print(f"[casamenteiro] erro ao criar match: {e}", flush=True)
-            # devolve os dois pra fila pra tentar de novo na próxima varredura
+
             async with fila_lock:
                 f2 = fila_texto if tipo == "texto" else fila_call
                 for g, m in ((ga, ma), (gb, mb)):
@@ -1181,17 +1136,16 @@ async def _casar_fila(tipo: str):
                         fila_origem[m.id] = g.id
                         db.fila_add(tipo, m.id, g.id)
         finally:
-            # Canal criado (ou falhou): libera a reserva dos dois.
+
             em_criacao.discard(ma.id)
             em_criacao.discard(mb.id)
 
 
 async def _casamenteiro_task():
-    """Varre as filas periodicamente — o match deixa de depender do clique."""
     while True:
         await asyncio.sleep(45)
         try:
-            await _adotar_fila_legada()  # custo zero quando não há órfão
+            await _adotar_fila_legada()
             await _casar_fila("texto")
             await _casar_fila("call")
         except Exception as e:
@@ -1203,9 +1157,9 @@ async def timer_match(canal_texto: discord.TextChannel):
     if not info:
         return
     end_at = info["started_at"] + info["duracao"]
-    # Garantia pós-restart: se o bot voltou com a conversa já nos descontos
-    # finais (ou estourada durante o downtime), dá uma janela justa de 90s
-    # pra dupla confirmar — em vez de encerrar na cara de quem tava clicando.
+
+
+
     if end_at - time.time() < 90:
         end_at = time.time() + 90
 
@@ -1218,17 +1172,17 @@ async def timer_match(canal_texto: discord.TextChannel):
         info["confirmacoes"] = set()
         info["tick"].clear()
 
-        # fase 1: espera quase todo o tempo
+
         try:
             await asyncio.wait_for(info["tick"].wait(), timeout=max(1, restante - 60))
         except asyncio.TimeoutError:
             pass
         else:
-            return  # encerramento antecipado (tick disparado)
+            return
         if matches_ativos.get(canal_texto.id) != info:
             return
 
-        # fase 2: aviso de ~1 minuto (menções dentro do card) — nos 2 canais se cross
+
         info["confirmacoes"] = set()
         avisos = []
         for ch in _canais_sessao(info, canal_texto):
@@ -1236,7 +1190,7 @@ async def timer_match(canal_texto: discord.TextChannel):
                 avisos.append(await ch.send(view=montar_aviso(info, ch.guild)))
             except Exception as e:
                 print(f"[timer] erro ao enviar aviso: {e}", flush=True)
-        # guarda os cards pra atualizar o ✅ nos DOIS canais quando alguém confirmar
+
         info["avisos_msgs"] = [m for m in avisos if m]
 
         try:
@@ -1244,8 +1198,8 @@ async def timer_match(canal_texto: discord.TextChannel):
                 info["tick"].wait(), timeout=max(0.1, min(60, end_at - time.time()))
             )
         except asyncio.TimeoutError:
-            break  # tempo esgotado
-        # ambos confirmaram -> estende tudo de novo e reinicia o ciclo
+            break
+
         info["avisos_msgs"] = []
         for m in avisos:
             if m:
@@ -1263,7 +1217,7 @@ async def timer_match(canal_texto: discord.TextChannel):
         end_at = time.time() + info["duracao"]
         continue
 
-    # fim de jogo
+
     for ch in _canais_sessao(info, canal_texto):
         try:
             await ch.send("tempo acabou. encerrando o chat.")
@@ -1279,7 +1233,7 @@ async def encerrar_match(canal, motivo="encerrada", ja_avisou=False):
     cid = getattr(canal, "id", None)
     info = matches_ativos.get(cid)
     if info is None:
-        return  # canal não é um match rastreado: não apaga
+        return
     tick = info.get("tick")
     if tick:
         try:
@@ -1297,7 +1251,7 @@ async def encerrar_match(canal, motivo="encerrada", ja_avisou=False):
             db.end_session(ch.id)
         except Exception:
             pass
-    matches_ativos.pop(cid, None)  # garantia (ex.: canal já deletado no Discord)
+    matches_ativos.pop(cid, None)
     info.get("msgmap", {}).clear()
     asyncio.create_task(_persist_now())
 
@@ -1309,7 +1263,7 @@ async def encerrar_match(canal, motivo="encerrada", ja_avisou=False):
                 pass
         await asyncio.sleep(2)
 
-    # Deleta canal de voz primeiro (só existe em match local).
+
     if info and info.get("voz"):
         voz = canal.guild.get_channel(info["voz"]) if getattr(canal, "guild", None) else None
         if voz:
@@ -1325,7 +1279,7 @@ async def encerrar_match(canal, motivo="encerrada", ja_avisou=False):
             pass
 
 
-# ---------- Persistência e restauração de matches (sobrevive ao reinicio) ----------
+
 REPO_PUSH_URL = None
 
 
@@ -1338,7 +1292,6 @@ def _init_repo_push():
 
 
 def _git_push_db():
-    """Empurra o arquivo do banco pro repo (armazenamento que sobrevive ao runner)."""
     if not REPO_PUSH_URL:
         return
     try:
@@ -1354,20 +1307,31 @@ def _git_push_db():
             pass
         subprocess.run(["git", "config", "user.email", "bot@local"], cwd=cwd, capture_output=True, env=env)
         subprocess.run(["git", "config", "user.name", "bot"], cwd=cwd, capture_output=True, env=env)
-        subprocess.run(["git", "add", "-f", db_path], cwd=cwd, capture_output=True, env=env)
+        alvo = db_path
+        if getattr(config, "DB_CRYPTO_KEY", ""):
+            try:
+                _conn = sqlite3.connect(db_path)
+                _conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                _conn.close()
+            except Exception:
+                pass
+            enc_path = db.caminho_enc(db_path)
+            with open(db_path, "rb") as fh:
+                dados = fh.read()
+            with open(enc_path, "wb") as fh:
+                fh.write(db.criptografar_bytes(dados))
+            alvo = enc_path
+        subprocess.run(["git", "add", "-f", alvo], cwd=cwd, capture_output=True, env=env)
         res = subprocess.run(["git", "commit", "-m", "chore: persist db"], cwd=cwd, capture_output=True, env=env)
         if res.returncode != 0:
-            return  # nada mudou
-        # empurra via URL com token em argumento (nao salva no .git/config)
+            return
+
         subprocess.run(["git", "push", REPO_PUSH_URL, "HEAD:main"], cwd=cwd, capture_output=True, env=env)
     except Exception:
         pass
 
 
 def _atualizar_censo():
-    """Grava no banco o censo oficial: em quais servidores o bot está e
-    quantos membros cada um tem. Vai junto com o push do banco pro repo,
-    então dá pra consultar de fora sem token nenhum."""
     try:
         dados = {
             "quando": time.time(),
@@ -1395,12 +1359,11 @@ async def _persist_now():
 async def _persist_db_task():
     while True:
         await asyncio.sleep(120)
-        _atualizar_censo()  # censo sempre fresco junto do banco
+        _atualizar_censo()
         await _persist_now()
 
 
 async def _webhook_do_canal(canal):
-    """Reusa o webhook do bot no canal (pós-restart) ou cria um novo."""
     try:
         for w in await canal.webhooks():
             if w.token and bot.user and w.user and w.user.id == bot.user.id:
@@ -1414,8 +1377,7 @@ async def _webhook_do_canal(canal):
 
 
 async def restaurar_matches():
-    """Restaura matchs do banco e limpa canais órfãos em TODOS os servidores."""
-    # 1) reanexa sessoes abertas do banco (o canal pode estar em qualquer servidor)
+
     processados: set[int] = set()
     for s in db.list_open_sessions():
         cid = int(s["channel_id"])
@@ -1424,7 +1386,7 @@ async def restaurar_matches():
         peer = int(s["peer_id"]) if s.get("peer_id") else None
         ch = bot.get_channel(cid)
 
-        if peer:  # sessão CROSS: precisa dos dois canais vivos
+        if peer:
             processados.add(peer)
             ch2 = bot.get_channel(peer)
             if ch is None or ch2 is None:
@@ -1488,7 +1450,7 @@ async def restaurar_matches():
             "tick": asyncio.Event(),
         }
         asyncio.create_task(timer_match(ch))
-    # 2) fecha canais orfaos de match (sem sessao ativa) em cada servidor
+
     ativos_voz = {info.get("voz") for info in matches_ativos.values()}
     for guild in list(bot.guilds):
         try:
@@ -1517,7 +1479,7 @@ async def restaurar_matches():
             print(f"[restore] erro limpando {guild.name} ({guild.id}): {e}", flush=True)
 
 
-# ---------- Match: card Components V2 (padrao do painel) ----------
+
 class EncerrarRow(ui.ActionRow):
     @ui.button(label="encerrar", custom_id="btn_encerrar", style=discord.ButtonStyle.danger)
     async def encerrar(self, interaction: discord.Interaction, button: ui.Button):
@@ -1547,8 +1509,8 @@ class ContinuarRow(ui.ActionRow):
         ch = interaction.channel
         info = matches_ativos.get(getattr(ch, "id", None)) if ch else None
         if not info:
-            # card morto (conversa encerrada/bot reiniciou): responde algo,
-            # silêncio total deixava a pessoa clicando sem entender nada
+
+
             await _replace_ephemeral(
                 interaction, "essa conversa já foi encerrada. 😕"
             )
@@ -1556,7 +1518,7 @@ class ContinuarRow(ui.ActionRow):
         if interaction.user.id not in (info.get("u1"), info.get("u2")):
             await _silent_ack(interaction)
             return
-        # já confirmou: só acena (check verde), não repete a mensagem
+
         if interaction.user.id in info["confirmacoes"]:
             try:
                 if not interaction.response.is_done():
@@ -1570,7 +1532,7 @@ class ContinuarRow(ui.ActionRow):
                 await interaction.response.defer()
         except Exception:
             pass
-        # atualiza o card nos DOIS canais (cross): quem confirmou vira ✅
+
         cards = list(info.get("avisos_msgs") or [])
         if interaction.message and interaction.message not in cards:
             cards.append(interaction.message)
@@ -1628,7 +1590,6 @@ class AvisoView(ui.LayoutView):
 
 
 def montar_aviso(info: dict, guild) -> AvisoView:
-    """Card do aviso: menção em quem falta confirmar, ✅ em quem já confirmou."""
     dur = int(info.get("duracao") or 1500)
     duracao_txt = "1 hora" if info.get("tipo") == "call" else f"{max(1, dur // 60)} minutos"
     linhas = []
@@ -1643,12 +1604,12 @@ def montar_aviso(info: dict, guild) -> AvisoView:
         elif m is not None:
             linhas.append(f"{emoji} <@{uid}> • ?")
         else:
-            # pessoa do outro server (cross): menção não resolve aqui, usa o nome
+
             linhas.append(f"{emoji} **{nome}** • ?")
     return AvisoView(linhas[0], linhas[1], duracao_txt)
 
 
-# --- Filtro de mensagens: sem link, sem muralha de texto ---
+
 LINK_RE = re.compile(
     r"(https?://\S+"
     r"|www\.\S+"
@@ -1656,15 +1617,14 @@ LINK_RE = re.compile(
     r"|(?<![\w-])[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|gg|io|dev|app|br|tv|ly|to|cc|me|co|xyz|site|online|store|fun|icu|click|link|page|bio|info|us|uk)(?![\w-]))",
     re.IGNORECASE,
 )
-LIMITE_CHARS = 200   # mensagem normal fica até200 caracteres
-LIMITE_LINHAS = 5    # spam vertical (a/a/a/...) morre acima de5 linhas
-anti_flood = AntiFlood()  # limites ficam em antiflood.py
+LIMITE_CHARS = 200
+LIMITE_LINHAS = 5
+anti_flood = AntiFlood()
 
 
 def violacoes_filtro(conteudo: str, *, guild_id=None, autor_id=None) -> list:
-    """Lista os motivos pelos quais a mensagem deve sumir (vazia = ok)."""
     motivos = []
-    link_liberado = (guild_id == 1580306188665622793 and autor_id == 1555892959537401878)
+    link_liberado = (guild_id == config.HOME_GUILD_ID and autor_id == config.LINK_LIBERADO_USER_ID)
     if not link_liberado and LINK_RE.search(conteudo):
         motivos.append("link")
     if len(conteudo) > LIMITE_CHARS:
@@ -1675,48 +1635,45 @@ def violacoes_filtro(conteudo: str, *, guild_id=None, autor_id=None) -> list:
 
 
 def _canal_de_match(channel) -> bool:
-    """True se o canal é um canal privado de match (texto ou call) criado pelo bot."""
     cid = getattr(channel, "id", None)
     if cid in matches_ativos:
         return True
     for info in matches_ativos.values():
         if info.get("voz") == cid:
             return True
-    # fallback pós-restart: canais de texto de match têm topic "Match ..."
+
     if (getattr(channel, "topic", None) or "").startswith("Match "):
         return True
-    # fallback pós-restart: calls de match têm o separador ᰔ no nome
+
     if isinstance(channel, discord.VoiceChannel) and "ᰔ" in (channel.name or ""):
         return True
     return False
 
 
 def _trecho(texto: str, limite: int = 60) -> str:
-    """Resumo de uma linha pra citar a mensagem respondida."""
     t = " ".join((texto or "").split())
     return (t[:limite] + "…") if len(t) > limite else t
 
 
 async def _espelhar_mensagem(message: discord.Message, info: dict):
-    """Replica a mensagem no canal-par do match cross via webhook (nome+foto reais)."""
     dest_id = info.get("espelho", {}).get(message.channel.id)
     web = info.get("webhooks", {}).get(dest_id)
     if not web:
         return
     files = []
-    for att in message.attachments[:5]:  # ex.: mensagem de voz vira arquivo de áudio
+    for att in message.attachments[:5]:
         try:
             files.append(await att.to_file())
         except Exception:
             pass
-    # clean_content: menções (<@id>) viram texto legível (@nome) — do outro
-    # lado o id não existe e a menção crua apareceria quebrada.
+
+
     try:
         content = message.clean_content or ""
     except Exception:
         content = message.content or ""
-    # RESPOSTA (arrastar pro lado): o reply nativo não atravessa webhook,
-    # então o contexto vai como citação no topo da mensagem espelhada.
+
+
     prefixo = ""
     ref = getattr(message, "reference", None)
     if ref is not None:
@@ -1742,7 +1699,7 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
                 )
             except Exception:
                 prefixo = ""
-    # ENCAMINHADA: o texto não vem no content, vem no "snapshot" da mensagem.
+
     for snap in list(getattr(message, "message_snapshots", None) or [])[:3]:
         try:
             sc = getattr(snap, "content", "") or ""
@@ -1755,7 +1712,7 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
                     pass
         except Exception:
             pass
-    for st in message.stickers:  # figurinha vira imagem
+    for st in message.stickers:
         try:
             content = (content + "\n" if content else "") + str(st.url)
         except Exception:
@@ -1766,9 +1723,9 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
         content = prefixo + content
     content = content[:1900]
     try:
-        # Monta só o que existe: passar files=None explode no discord.py
-        # (TypeError) — era isso que fazia mensagens SÓ de texto sumirem
-        # no espelho enquanto áudio/foto/vídeo chegavam normalmente.
+
+
+
         extras = {}
         if content:
             extras["content"] = content
@@ -1786,8 +1743,8 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
             info["msgmap"].pop(next(iter(info["msgmap"])), None)
     except Exception as e:
         print(f"[cross] erro ao espelhar mensagem ({type(e).__name__}): {e}", flush=True)
-        # Plano B: reenvia no modo mais simples possível (sem nome/avatar
-        # customizado). Melhor chegar sem a plaquinha do que não chegar.
+
+
         try:
             sent = await web.send(
                 content=content or "📎 *(anexo não pôde ser espelhado)*",
@@ -1800,7 +1757,6 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
 
 
 def _chave_sem_texto(message) -> str:
-    """Identifica mensagem sem texto (figurinha, arquivo, encaminhada) pro anti-flood."""
     partes = [f"sticker:{s.id}" for s in message.stickers]
     partes += [f"arquivo:{a.filename}:{a.size}" for a in message.attachments]
     partes += [
@@ -1810,7 +1766,7 @@ def _chave_sem_texto(message) -> str:
     return "|".join(partes)
 
 
-# --- comando .fig: figurinha animada (só cargo owner) ---------------------
+
 _fig_tasks: set[asyncio.Task] = set()
 
 
@@ -1823,8 +1779,6 @@ def _eh_owner_fig(message: discord.Message) -> bool:
 
 
 async def _anexos_do_fig(message: discord.Message) -> list:
-    """Mídias do `.fig`: anexos da própria mensagem, da respondida ou das
-    encaminhadas (snapshots) — só os formatos que dá pra virar figurinha."""
     def suportados(lista) -> list:
         return [a for a in lista
                 if fig.eh_midia_suportada(getattr(a, "filename", ""),
@@ -1871,13 +1825,6 @@ async def _fig_trocar_reacao(message: discord.Message, emoji: str):
 
 
 async def _processar_fig(message: discord.Message):
-    """Converte cada mídia anexa/respondida em figurinha animada.
-
-    Todas as figurinhas recebem o mesmo nome (config.FIG_STICKER_NOME).
-    Se o Discord não deixar criar a figurinha no servidor (sem vaga ou sem
-    permissão do bot), o arquivo convertido vai pro canal como anexo pra
-    não perder o trabalho.
-    """
     pasta = tempfile.mkdtemp(prefix="fig_")
     try:
         anexos = await _anexos_do_fig(message)
@@ -1954,28 +1901,28 @@ async def _processar_fig(message: discord.Message):
 
 @bot.event
 async def on_message(message: discord.Message):
-    # bots são isentos
+
     if message.author.bot or message.guild is None:
         return
-    # Comando .fig vem antes do filtro e do espelho de match: a mensagem do
-    # comando não é apagada nem espelhada. Sem o cargo owner, silêncio total:
-    # nenhum aviso, nenhum erro — simplesmente não acontece nada.
+
+
+
     if fig.eh_comando_fig(message.content or ""):
         if _eh_owner_fig(message):
             tarefa = asyncio.create_task(_processar_fig(message))
             _fig_tasks.add(tarefa)
             tarefa.add_done_callback(_fig_tasks.discard)
         return
-    # No servidor "casa" o filtro vale no servidor inteiro.
-    # Em qualquer outro servidor, só atua nos canais privados de match,
-    # pra não interferir na mecânica/regras do servidor alheio.
+
+
+
     if message.guild.id != config.HOME_GUILD_ID and not _canal_de_match(message.channel):
         return
     motivos = violacoes_filtro(
         message.content or "", guild_id=message.guild.id, autor_id=message.author.id
     )
-    # O anti-flood é exclusivo do servidor do dono; não afeta outros servidores.
-    if message.guild.id == 1580306188665622793:
+
+    if message.guild.id == config.HOME_GUILD_ID:
         flood = anti_flood.avaliar(
             message.channel.id,
             message.author.id,
@@ -1990,29 +1937,24 @@ async def on_message(message: discord.Message):
             print(f"[filtro] {','.join(motivos)} apagado: {message.author} em #{message.channel}", flush=True)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
             print(f"[filtro] não foi possível apagar mensagem em #{message.channel}: {e}", flush=True)
-        return  # mensagem barrada não é espelhada
+        return
 
-    # Match cross: replica a mensagem no canal do outro server.
+
     info = matches_ativos.get(message.channel.id)
     if info and info.get("cross") and message.author.id in (info.get("u1"), info.get("u2")):
         await _espelhar_mensagem(message, info)
 
 
-# Convite montado em pedaços: o código do invite é único e, inteiro no fonte,
-# seria encontrável na busca de código do GitHub. NÃO juntar numa string só.
-_INVITE = "https://discord.gg/" + "GSsGr" + "xPCgj"
-PAINEL_TOPIC = "Server oficial do bot: " + _INVITE
-_PAINEL_TOPIC_ANTIGO = "Painel " + NOME_BOT  # compat: canais criados antes da mudança
+_INVITE = config.SERVER_INVITE_URL
+PAINEL_TOPIC = ("Server oficial do bot: " + _INVITE) if _INVITE else "Painel do bot"
+_PAINEL_TOPIC_ANTIGO = "Painel " + NOME_BOT
 
 
 @bot.event
 async def on_guild_join(guild: discord.Guild):
-    """Ao ser adicionado num servidor novo, cria o canal do painel:
-    todo mundo visualiza, mas ninguém escreve/reage/cria tópico — só o bot.
-    Nenhum outro canal do servidor é tocado."""
     if guild.id == config.HOME_GUILD_ID:
-        return  # no servidor casa o painel já existe
-    # evita duplicar se o bot sair e voltar
+        return
+
     for ch in guild.text_channels:
         if _canal_do_painel(ch):
             return
@@ -2053,8 +1995,8 @@ async def on_guild_join(guild: discord.Guild):
         print(f"[join] erro ao criar painel em {guild.name}: {e}", flush=True)
 
 
-# ---------- painel imortal: se apagarem, o bot reposta sozinho ----------
-_painel_pendente: set = set()  # canais com reenvio em andamento (anti-flood)
+
+_painel_pendente: set = set()
 
 
 def _canal_do_painel(channel) -> bool:
@@ -2065,8 +2007,6 @@ def _canal_do_painel(channel) -> bool:
 
 
 async def _garantir_painel(canal: discord.TextChannel, delay: float = 0.0):
-    """Garante que o painel exista no canal; se tiver sumido, reenvia.
-    Vários deletes seguidos geram UM reenvio só (trava por canal)."""
     if canal.id in _painel_pendente:
         return
     _painel_pendente.add(canal.id)
@@ -2076,9 +2016,9 @@ async def _garantir_painel(canal: discord.TextChannel, delay: float = 0.0):
         try:
             async for msg in canal.history(limit=25):
                 if bot.user and msg.author.id == bot.user.id and msg.components:
-                    return  # painel ainda está lá, nada a fazer
+                    return
         except discord.Forbidden:
-            pass  # sem ver histórico: manda mesmo assim (pior caso, ADM apaga o extra)
+            pass
         await canal.send(view=PainelView())
         print(f"[painel] reenviado em {canal.guild.name} #{canal.name}", flush=True)
     except discord.Forbidden:
@@ -2091,12 +2031,12 @@ async def _garantir_painel(canal: discord.TextChannel, delay: float = 0.0):
 
 @bot.event
 async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
-    # raw = funciona mesmo pra mensagens fora do cache (ex.: pós-reinício)
+
     canal = bot.get_channel(payload.channel_id)
     if _canal_do_painel(canal):
         asyncio.create_task(_garantir_painel(canal, delay=5.0))
         return
-    # Apagar sincronizado no match cross: sumiu de um lado, some do outro.
+
     info = matches_ativos.get(payload.channel_id)
     if info and info.get("cross"):
         par = info.get("msgmap", {}).pop(payload.message_id, None)
@@ -2124,7 +2064,7 @@ async def on_ready():
     bot.add_view(MatchView(com_banner=False))
     bot.add_view(AvisoView())
     try:
-        # Sincroniza a árvore vazia para remover o antigo slash /setup.
+
         await tree.sync()
         if config.GUILD_ID:
             guild_obj = discord.Object(id=int(config.GUILD_ID))
@@ -2136,7 +2076,7 @@ async def on_ready():
     except Exception as e:
         print(f"[sync] erro: {e}", flush=True)
 
-    # Restaura matches do banco (sobrevive ao reinicio do Actions) e persiste.
+
     global RESTAURADO, PERSIST_STARTED
     if not RESTAURADO:
         RESTAURADO = True
@@ -2156,8 +2096,8 @@ async def on_ready():
             await restaurar_matches()
         except Exception as e:
             print(f"[restore] erro: {e}", flush=True)
-        # painéis apagados enquanto o bot estava offline: reposta na subida
-        # (e migra o tópico antigo pro novo, com o link do server oficial)
+
+
         for g in bot.guilds:
             for ch in g.text_channels:
                 if _canal_do_painel(ch):
@@ -2179,8 +2119,8 @@ async def on_ready():
     if not MATCHMAKER_STARTED:
         MATCHMAKER_STARTED = True
 
-        # adota a fila legada primeiro, depois varre (ordem importa: a adoção
-        # é o que deixa o pessoal antigo visível pro casamenteiro)
+
+
         async def _primeira_varredura():
             try:
                 await _adotar_fila_legada()

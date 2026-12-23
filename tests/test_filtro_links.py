@@ -1,7 +1,7 @@
-"""Testa o filtro isolado, sem inicializar o cliente Discord ou o banco."""
 import ast
 from pathlib import Path
 import re
+import types
 import unittest
 
 
@@ -12,11 +12,12 @@ nodes = [node for node in tree.body if (
     isinstance(node, ast.Assign)
     and any(isinstance(target, ast.Name) and target.id in names for target in node.targets)
 ) or (isinstance(node, ast.FunctionDef) and node.name == "violacoes_filtro")]
-namespace = {"re": re}
+SERVER = 111111111111111111
+DONO = 222222222222222222
+namespace = {"re": re, "config": types.SimpleNamespace(
+    HOME_GUILD_ID=SERVER, LINK_LIBERADO_USER_ID=DONO)}
 exec(compile(ast.Module(body=nodes, type_ignores=[]), "bot.py", "exec"), namespace)
 violacoes = namespace["violacoes_filtro"]
-SERVER = 1580306188665622793
-DONO = 1555892959537401878
 
 
 class FiltroLinksTests(unittest.TestCase):

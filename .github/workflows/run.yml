@@ -22,6 +22,13 @@ jobs:
       GUILD_ID: ${{ secrets.GUILD_ID }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       DB_PATH: dados.db
+      HOME_GUILD_ID: ${{ secrets.HOME_GUILD_ID }}
+      LINK_LIBERADO_USER_ID: ${{ secrets.LINK_LIBERADO_USER_ID }}
+      FIG_OWNER_ROLE_ID: ${{ secrets.FIG_OWNER_ROLE_ID }}
+      BOT_NOME: ${{ secrets.BOT_NOME }}
+      SERVER_INVITE_URL: ${{ secrets.SERVER_INVITE_URL }}
+      FIG_STICKER_NOME: ${{ secrets.FIG_STICKER_NOME }}
+      DB_CRYPTO_KEY: ${{ secrets.DB_CRYPTO_KEY }}
     steps:
       - uses: actions/setup-python@v5
         with:

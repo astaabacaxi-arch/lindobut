@@ -30,7 +30,7 @@ class AntiFloodTests(unittest.TestCase):
     def msg(self, texto=None, *, usuario=1, canal=1, passo=0.0, **kw):
         self.now += passo
         self.n += 1
-        if texto is None:  # letras aleatórias o bastante para nunca parecerem repetidas
+        if texto is None:
             texto = "".join(chr(0x4E00 + self.n * 7 + i * 97) for i in range(8))
         return self.filtro.avaliar(canal, usuario, texto, **kw)
 
