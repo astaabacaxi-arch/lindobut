@@ -17,6 +17,7 @@ from discord.components import MediaGalleryItem
 import config
 import db
 from antiflood import AntiFlood
+from nomes_figurinhas import BASE as FIGURINHA_BASE, eh_figurinha_legada, nome_figurinha
 
 db.init_db()
 
@@ -1364,49 +1365,61 @@ def _git_push_db():
 async def _subir_figurinhas():
     """Sobe as figurinhas da pasta ./figurinhas no servidor casa — UMA vez.
 
+    v3: todas as figurinhas exibem o mesmo nome (FIGURINHA_BASE), mas cada
+    uma recebe um caractere invisível diferente (ver nomes_figurinhas), pra
+    não cair no erro de nome duplicado. O nome do arquivo em disco é só a
+    ordem (fig-01, fig-02, ...); o nome no Discord vem do índice.
+
     Resultado fica gravado no banco (meta 'figurinhas_resultado') pra dar pra
     conferir de fora. Se nada subir (ex.: sem permissão de Gerenciar
-    Expressões), tenta de novo no próximo restart até conseguir."""
+    Expressões), tenta de novo no próximo restart até conseguir. O flag
+    mudou de figurinhas_v2_ok para figurinhas_v3_ok pra subir de novo
+    depois do rename."""
     try:
-        if db.meta_get("figurinhas_v2_ok"):
+        if db.meta_get("figurinhas_v3_ok"):
             return
         g = bot.get_guild(config.HOME_GUILD_ID)
         pasta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "figurinhas")
         if g is None or not os.path.isdir(pasta):
             return
-        # v2: remove as versões antigas (com borda) pra subir as quadradas
+        # v3: remove as versões antigas (asta-*, com/sem borda, e as v2 já
+        # com o nome novo) pra subir as quadradas 320x320 atuais.
         try:
             for s in await g.fetch_stickers():
-                if s.name.startswith("asta-"):
+                if eh_figurinha_legada(s.name):
                     try:
                         await s.delete()
-                        print(f"[figurinhas] v1 removida: {s.name}", flush=True)
+                        print(f"[figurinhas] v3 removida: {s.name!r}", flush=True)
                     except Exception as e:
-                        print(f"[figurinhas] não removeu {s.name}: {e}", flush=True)
+                        print(f"[figurinhas] não removeu {s.name!r}: {e}", flush=True)
         except Exception as e:
             print(f"[figurinhas] erro listando stickers: {e}", flush=True)
-        existentes: set[str] = set()
         resultado = {}
+        indice = 0
         for f in sorted(os.listdir(pasta)):
             if not f.endswith(".png"):
                 continue
-            nome = f[:-4]
-            if nome in existentes:
-                resultado[nome] = "ja existia"
+            caminho = os.path.join(pasta, f)
+            # Limite do Discord: PNG, 320x320, até 512 KiB (citações abaixo).
+            if os.path.getsize(caminho) > 512 * 1024:
+                resultado[f] = "arquivo grande (>512 KiB)"
+                indice += 1
                 continue
+            nome = nome_figurinha(indice)
             try:
                 await g.create_sticker(
                     name=nome,
-                    description="asta",
+                    description=FIGURINHA_BASE,
                     emoji="😄",
-                    file=discord.File(os.path.join(pasta, f)),
+                    file=discord.File(caminho),
                 )
-                resultado[nome] = "ok"
+                resultado[f] = f"ok #{indice} {nome!r}"
             except Exception as e:
-                resultado[nome] = f"erro {type(e).__name__}: {e}"[:160]
+                resultado[f] = f"erro {type(e).__name__}: {e}"[:160]
+            indice += 1
         db.meta_set("figurinhas_resultado", json.dumps(resultado, ensure_ascii=False))
-        if any(v in ("ok", "ja existia") for v in resultado.values()):
-            db.meta_set("figurinhas_v2_ok", "1")
+        if any(v.startswith("ok") for v in resultado.values()):
+            db.meta_set("figurinhas_v3_ok", "1")
         print(f"[figurinhas] {resultado}", flush=True)
         asyncio.create_task(_persist_now())
     except Exception as e:
