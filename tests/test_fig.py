@@ -20,7 +20,8 @@ _consts = {
 }
 _funcs = {
     "_fig_nome", "_fig_normalizar", "_fig_decodificar", "_fig_quadrado",
-    "_fig_apng", "_fig_tentar_apng", "_fig_quadros_gif", "_fig_quadros_video",
+    "_fig_chunk", "_fig_linhas", "_fig_apng_delta", "_fig_tentar_apng",
+    "_fig_quadros_gif", "_fig_quadros_video",
     "_fig_processar", "_fig_cargo_normalizado", "_fig_eh_owner",
 }
 nodes = [
@@ -125,17 +126,18 @@ class QuadradoEAnimadoTests(unittest.TestCase):
             self.assertEqual(len(quadros), int(namespace["_FIG_MAX_SEG"] * namespace["_FIG_FPS"]))
             self.assertEqual(quadros[0].size, (320, 320))
 
-    def test_apng_rgb_preserva_cor_exata(self):
-        # RGB puro: a cor do quadro de saida tem que ser a da fonte,
-        # sem paleta, sem blur, sem downscale.
+    def test_apng_delta_preserva_cor_exata(self):
+        # Encoder delta RGB (o das figurinhas originais): a cor de cada
+        # quadro de saida tem que ser a da fonte, sem paleta, sem blur,
+        # sem downscale.
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             from PIL import Image
 
             cores = ((255, 0, 0), (0, 255, 0), (0, 0, 255))
             quadros = [Image.new("RGB", (320, 320), cor) for _ in range(10) for cor in cores]
-            destino = tmp / "fig-rgb.png"
-            namespace["_fig_apng"](quadros, destino, fps=30)
+            destino = tmp / "fig-delta.png"
+            namespace["_fig_apng_delta"](quadros, destino, fps=30)
             with Image.open(destino) as im:
                 self.assertEqual(im.size, (320, 320))
                 self.assertEqual(im.mode, "RGB")
@@ -147,25 +149,53 @@ class QuadradoEAnimadoTests(unittest.TestCase):
                     )
             self.assertLess(destino.stat().st_size, namespace["_FIG_LIMITE"])
 
-    def test_apng_paleta_e_so_ultimo_recurso(self):
-        # Ruido puro nao cabe em RGB nem a 1s: cai pra paleta (modo P),
-        # mas continua animado, 320x320 e dentro dos 512 KiB.
+    def test_apng_delta_funde_quadros_identicos(self):
+        # Quadros repetidos viram um so fcTL com delay acumulado (o
+        # metodo das figurinhas originais), sem duplicar bytes.
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             from PIL import Image
-            import random
 
-            rng = random.Random(42)
-            quadros = [
-                Image.frombytes("RGB", (320, 320), rng.randbytes(320 * 320 * 3))
-                for _ in range(10)
-            ]
-            destino = tmp / "fig-ruido.png"
+            quadros = (
+                [Image.new("RGB", (320, 320), (255, 0, 0))] * 5
+                + [Image.new("RGB", (320, 320), (0, 255, 0))]
+                + [Image.new("RGB", (320, 320), (255, 0, 0))] * 4
+            )
+            destino = tmp / "fig-funde.png"
+            namespace["_fig_apng_delta"](quadros, destino, fps=30)
+            with Image.open(destino) as im:
+                # 3 quadros escritos: vermelho (delay 5), verde (delay 1),
+                # vermelho de novo (delay 4) — os repetidos fundiram.
+                self.assertEqual(im.n_frames, 3)
+                im.seek(0)
+                self.assertEqual(im.convert("RGB").getpixel((10, 10)), (255, 0, 0))
+                im.seek(1)
+                self.assertEqual(im.convert("RGB").getpixel((10, 10)), (0, 255, 0))
+                im.seek(2)
+                self.assertEqual(im.convert("RGB").getpixel((10, 10)), (255, 0, 0))
+            self.assertLess(destino.stat().st_size, namespace["_FIG_LIMITE"])
+
+    def test_tentar_apng_fundo_estatico_cabe_em_rgb(self):
+        # Fundo estatico + objeto se movendo: o delta guarda so a mudanca,
+        # entao a janela cheia cabe em RGB, animada e 320x320.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            from PIL import Image, ImageDraw
+
+            quadros = []
+            for k in range(30):
+                im = Image.new("RGB", (320, 320), (0, 0, 255))
+                ImageDraw.Draw(im).rectangle(
+                    (k * 10, 100, k * 10 + 80, 180), fill=(255, 0, 0))
+                quadros.append(im)
+            destino = tmp / "fig-movimento.png"
             namespace["_fig_tentar_apng"](quadros, destino, fps=30)
             with Image.open(destino) as im:
                 self.assertEqual(im.size, (320, 320))
-                self.assertEqual(im.mode, "P")
+                self.assertEqual(im.mode, "RGB")
                 self.assertGreaterEqual(im.n_frames, 2)
+                im.seek(im.n_frames - 1)
+                self.assertEqual(im.convert("RGB").getpixel((10, 10)), (0, 0, 255))
             self.assertLessEqual(destino.stat().st_size, namespace["_FIG_LIMITE"])
 
     def test_processar_gif_e_mp4(self):
@@ -231,8 +261,8 @@ class QuadradoEAnimadoTests(unittest.TestCase):
                 capture_output=True, check=True, timeout=120,
             )
             quadros, fps = namespace["_fig_quadros_video"](video, tmp / "q")
-            self.assertEqual(fps, 30)
-            self.assertEqual(len(quadros), 60)  # 2s a 30fps
+            self.assertEqual(fps, 10)  # fonte e de 10fps: extrai no fps dela
+            self.assertEqual(len(quadros), 20)  # 2s a 10fps
             from PIL import Image
 
             with Image.open(quadros[0]) as im:
