@@ -125,21 +125,48 @@ class QuadradoEAnimadoTests(unittest.TestCase):
             self.assertEqual(len(quadros), int(namespace["_FIG_MAX_SEG"] * namespace["_FIG_FPS"]))
             self.assertEqual(quadros[0].size, (320, 320))
 
-    def test_apng_30fps_e_paleta_preservam_quadros(self):
+    def test_apng_rgb_preserva_cor_exata(self):
+        # RGB puro: a cor do quadro de saida tem que ser a da fonte,
+        # sem paleta, sem blur, sem downscale.
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            quadros = namespace["_fig_quadros_gif"](self._gif_teste(tmp))[:30]
             from PIL import Image
 
-            for paleta, cores, mini in ((False, 256, 0), (True, 64, 0), (True, 8, 160)):
-                destino = tmp / f"fig-{paleta}-{cores}-{mini}.png"
-                namespace["_fig_apng"](quadros, destino, fps=30, paleta=paleta, cores=cores, mini=mini)
-                with Image.open(destino) as im:
-                    self.assertEqual(im.size, (320, 320))
-                    # animada (o Pillow pode fundir quadros repetidos do GIF
-                    # de 3 cores: o essencial e nao virar foto)
-                    self.assertGreaterEqual(getattr(im, "n_frames", 1), 2)
-                self.assertLess(destino.stat().st_size, namespace["_FIG_LIMITE"])
+            cores = ((255, 0, 0), (0, 255, 0), (0, 0, 255))
+            quadros = [Image.new("RGB", (320, 320), cor) for _ in range(10) for cor in cores]
+            destino = tmp / "fig-rgb.png"
+            namespace["_fig_apng"](quadros, destino, fps=30)
+            with Image.open(destino) as im:
+                self.assertEqual(im.size, (320, 320))
+                self.assertEqual(im.mode, "RGB")
+                self.assertGreaterEqual(im.n_frames, 2)
+                for k in range(len(quadros)):
+                    im.seek(k)
+                    self.assertEqual(
+                        im.convert("RGB").getpixel((160, 160)), cores[k % 3], f"quadro {k}"
+                    )
+            self.assertLess(destino.stat().st_size, namespace["_FIG_LIMITE"])
+
+    def test_apng_paleta_e_so_ultimo_recurso(self):
+        # Ruido puro nao cabe em RGB nem a 1s: cai pra paleta (modo P),
+        # mas continua animado, 320x320 e dentro dos 512 KiB.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            from PIL import Image
+            import random
+
+            rng = random.Random(42)
+            quadros = [
+                Image.frombytes("RGB", (320, 320), rng.randbytes(320 * 320 * 3))
+                for _ in range(10)
+            ]
+            destino = tmp / "fig-ruido.png"
+            namespace["_fig_tentar_apng"](quadros, destino, fps=30)
+            with Image.open(destino) as im:
+                self.assertEqual(im.size, (320, 320))
+                self.assertEqual(im.mode, "P")
+                self.assertGreaterEqual(im.n_frames, 2)
+            self.assertLessEqual(destino.stat().st_size, namespace["_FIG_LIMITE"])
 
     def test_processar_gif_e_mp4(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -173,8 +200,8 @@ class QuadradoEAnimadoTests(unittest.TestCase):
             self.assertLess(destino_mp4.stat().st_size, namespace["_FIG_LIMITE"])
 
     def test_tentar_apng_sempre_30fps_e_cabe(self):
-        # Escada de compressao nunca cai de fps: mesmo com paleta apertada,
-        # o resultado e animado e cabe nos 512 KiB.
+        # Escada nunca cai de fps nem mexe na cor quando o RGB cabe:
+        # o GIF de 3 cores sai em RGB, animado e dentro dos 512 KiB.
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             quadros = namespace["_fig_quadros_gif"](self._gif_teste(tmp))
@@ -184,6 +211,7 @@ class QuadradoEAnimadoTests(unittest.TestCase):
 
             with Image.open(destino) as im:
                 self.assertEqual(im.size, (320, 320))
+                self.assertEqual(im.mode, "RGB")
                 self.assertGreaterEqual(getattr(im, "n_frames", 1), 2)
             self.assertLessEqual(destino.stat().st_size, namespace["_FIG_LIMITE"])
 
