@@ -7,3 +7,4 @@ __pycache__/
 *.token
 preview_*.py
 apply_round.py
+.venv/
