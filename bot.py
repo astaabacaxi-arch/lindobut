@@ -1859,27 +1859,38 @@ def _fig_quadrado(im):
     return im.crop((x, y, x + lado, y + lado)).resize((320, 320), Image.LANCZOS)
 
 
-def _fig_apng(imagens: list, destino: Path, *, fps: int, paleta: bool, cores: int = 256) -> Path:
+def _fig_apng(
+    imagens: list, destino: Path, *, fps: int, paleta: bool, cores: int = 256, mini: int = 0
+) -> Path:
     """APNG a partir de imagens ja quadradas 320x320 (sem tocar em disco).
 
     Paleta sem dithering: dithering polui o quadro e estraga a compressao.
+    `mini` (ultimo recurso): abaixa pra mini x mini e volta pra 320 com
+    NEAREST — cria blocos planos que comprimem muito melhor.
     """
     from PIL import Image
 
     convertidas = []
+    fonte = imagens
     try:
-        if paleta:
-            convertidas = [
-                im.convert("P", palette=Image.ADAPTIVE, colors=cores, dither=Image.NONE)
+        if mini:
+            fonte = [
+                im.resize((mini, mini), Image.LANCZOS).resize((320, 320), Image.NEAREST)
                 for im in imagens
             ]
-            convertidas[0].save(
-                destino, "PNG", save_all=True, append_images=convertidas[1:],
+            convertidas += fonte
+        if paleta:
+            convertidas += [
+                im.convert("P", palette=Image.ADAPTIVE, colors=cores, dither=Image.NONE)
+                for im in fonte
+            ]
+            convertidas[-len(fonte):][0].save(
+                destino, "PNG", save_all=True, append_images=convertidas[-len(fonte) + 1:],
                 duration=round(1000 / fps), loop=0, compress_level=9,
             )
         else:
-            imagens[0].save(
-                destino, "PNG", save_all=True, append_images=imagens[1:],
+            fonte[0].save(
+                destino, "PNG", save_all=True, append_images=fonte[1:],
                 duration=round(1000 / fps), loop=0, compress_level=9,
             )
     finally:
@@ -1894,17 +1905,21 @@ def _fig_tentar_apng(imagens: list, destino: Path) -> Path:
     Aperta so a compressao (cores da paleta) e, no limite, encurta a
     janela em segundos — nunca cai pra 15/5fps, que parece foto."""
     tentativas = (
-        # (paleta, cores, quadros_maximos)  quadros_maximos = segundos * 30
-        (False, 256, None), (True, 256, None), (True, 128, None),
-        (True, 64, None), (True, 32, None),
-        (True, 32, 90), (True, 32, 60), (True, 32, 45), (True, 32, 30),
+        # (paleta, cores, quadros_maximos, mini)  quadros_maximos = segundos * 30
+        (False, 256, None, 0), (True, 256, None, 0), (True, 128, None, 0),
+        (True, 64, None, 0), (True, 32, None, 0), (True, 16, None, 0),
+        (True, 8, None, 0), (True, 8, 90, 0), (True, 8, 60, 0),
+        (True, 8, 30, 0), (True, 8, None, 160),
     )
-    for paleta, cores, limite in tentativas:
-        _fig_apng(imagens[:limite], destino, fps=_FIG_FPS, paleta=paleta, cores=cores)
+    for paleta, cores, limite, mini in tentativas:
+        _fig_apng(
+            imagens[:limite], destino, fps=_FIG_FPS,
+            paleta=paleta, cores=cores, mini=mini,
+        )
         if destino.stat().st_size <= _FIG_LIMITE:
             return destino
         destino.unlink(missing_ok=True)
-    raise RuntimeError("APNG acima de 512 KiB mesmo a 30fps com paleta de 32 cores e 1s")
+    raise RuntimeError("APNG acima de 512 KiB mesmo a 30fps com paleta de 8 cores")
 
 
 def _fig_quadros_gif(origem: Path) -> list:

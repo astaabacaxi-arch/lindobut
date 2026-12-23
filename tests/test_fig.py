@@ -129,9 +129,9 @@ class QuadradoEAnimadoTests(unittest.TestCase):
             quadros = namespace["_fig_quadros_gif"](self._gif_teste(tmp))[:30]
             from PIL import Image
 
-            for paleta, cores in ((False, 256), (True, 64)):
-                destino = tmp / f"fig-{paleta}.png"
-                namespace["_fig_apng"](quadros, destino, fps=30, paleta=paleta, cores=cores)
+            for paleta, cores, mini in ((False, 256, 0), (True, 64, 0), (True, 8, 160)):
+                destino = tmp / f"fig-{paleta}-{cores}-{mini}.png"
+                namespace["_fig_apng"](quadros, destino, fps=30, paleta=paleta, cores=cores, mini=mini)
                 with Image.open(destino) as im:
                     self.assertEqual(im.size, (320, 320))
                     # animada (o Pillow pode fundir quadros repetidos do GIF
