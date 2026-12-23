@@ -1860,23 +1860,28 @@ def _fig_quadrado(im):
 
 
 def _fig_apng(
-    imagens: list, destino: Path, *, fps: int, paleta: bool, cores: int = 256, mini: int = 0
+    imagens: list, destino: Path, *, fps: int, paleta: bool, cores: int = 256,
+    mini: int = 0, blur: float = 0,
 ) -> Path:
     """APNG a partir de imagens ja quadradas 320x320 (sem tocar em disco).
 
     Paleta sem dithering: dithering polui o quadro e estraga a compressao.
-    `mini` (ultimo recurso): abaixa pra mini x mini e volta pra 320 com
+    `blur` suaviza o ruido de alta frequencia (video do WhatsApp) e
+    `mini` (ultimo recurso) abaixa pra mini x mini e volta pra 320 com
     NEAREST — cria blocos planos que comprimem muito melhor.
     """
-    from PIL import Image
+    from PIL import Image, ImageFilter
 
     convertidas = []
     fonte = imagens
     try:
+        if blur:
+            fonte = [im.filter(ImageFilter.GaussianBlur(blur)) for im in imagens]
+            convertidas += fonte
         if mini:
             fonte = [
                 im.resize((mini, mini), Image.LANCZOS).resize((320, 320), Image.NEAREST)
-                for im in imagens
+                for im in fonte
             ]
             convertidas += fonte
         if paleta:
@@ -1899,27 +1904,30 @@ def _fig_apng(
     return destino
 
 
-def _fig_tentar_apng(imagens: list, destino: Path) -> Path:
-    """Sempre 30fps (o fps normal do video), ate caber nos 512 KiB.
+def _fig_tentar_apng(imagens: list, destino: Path, *, fps: int = _FIG_FPS) -> Path:
+    """Maximo de fps e de duracao possiveis, ate caber nos 512 KiB.
 
-    Aperta so a compressao (cores da paleta) e, no limite, encurta a
-    janela em segundos — nunca cai pra 15/5fps, que parece foto."""
+    Aperta so a qualidade (cores, blur, mini) mantendo o fps da fonte e a
+    janela cheia; so no desespero encurta a janela em segundos — nunca
+    cai pra 15/5fps, que parece foto. `fps` e o da fonte (30 ou 60)."""
     tentativas = (
-        # (paleta, cores, quadros_maximos, mini)  quadros_maximos = segundos * 30
-        (False, 256, None, 0), (True, 256, None, 0), (True, 128, None, 0),
-        (True, 64, None, 0), (True, 32, None, 0), (True, 16, None, 0),
-        (True, 8, None, 0), (True, 8, 90, 0), (True, 8, 60, 0),
-        (True, 8, 30, 0), (True, 8, None, 160),
+        # (paleta, cores, segundos, mini, blur)  segundos None = janela cheia
+        (False, 256, None, 0, 0), (True, 256, None, 0, 0), (True, 128, None, 0, 0),
+        (True, 64, None, 0, 0), (True, 32, None, 0, 0), (True, 16, None, 0, 0),
+        (True, 8, None, 0, 0), (True, 8, None, 0, 1), (True, 8, None, 0, 2),
+        (True, 8, None, 160, 1), (True, 8, None, 160, 2), (True, 4, None, 160, 2),
+        (True, 4, None, 120, 2),
+        (True, 8, 3, 160, 1), (True, 8, 2, 160, 1), (True, 8, 1, 160, 1),
     )
-    for paleta, cores, limite, mini in tentativas:
+    for paleta, cores, segundos, mini, blur in tentativas:
+        sub = imagens[: int(segundos * fps)] if segundos else imagens
         _fig_apng(
-            imagens[:limite], destino, fps=_FIG_FPS,
-            paleta=paleta, cores=cores, mini=mini,
+            sub, destino, fps=fps, paleta=paleta, cores=cores, mini=mini, blur=blur,
         )
         if destino.stat().st_size <= _FIG_LIMITE:
             return destino
         destino.unlink(missing_ok=True)
-    raise RuntimeError("APNG acima de 512 KiB mesmo a 30fps com paleta de 8 cores")
+    raise RuntimeError(f"APNG acima de 512 KiB mesmo a {fps}fps com paleta de 4 cores")
 
 
 def _fig_quadros_gif(origem: Path) -> list:
@@ -1948,24 +1956,36 @@ def _fig_quadros_gif(origem: Path) -> list:
     ]
 
 
-def _fig_quadros_video(origem: Path, pasta: Path) -> list[Path]:
-    """MP4 e afins -> quadros ja cortados em 320x320 via ffmpeg (30fps)."""
+def _fig_quadros_video(origem: Path, pasta: Path, fps_forcado: int | None = None) -> tuple[list[Path], int]:
+    """MP4 e afins -> quadros cortados em 320x320 via ffmpeg.
+
+    Detecta o fps da fonte (60 se for >= 50, senao 30) e extrai nesse fps:
+    o maximo que der pra extrair, com o tamanho original do video (ate
+    _FIG_MAX_SEG). Retorna (quadros, fps_usado)."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         import imageio_ffmpeg
 
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    fps = fps_forcado
+    if fps is None:
+        probe = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", str(origem)],
+            capture_output=True, text=True, timeout=60,
+        )
+        m = re.search(r"([\d.]+)\s+fps", probe.stderr)
+        fps = 60 if m and float(m.group(1)) >= 50 else _FIG_FPS
     pasta.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(
         [ffmpeg, "-y", "-i", str(origem),
-         "-vf", (f"fps={_FIG_FPS},scale=320:320:force_original_aspect_ratio=increase,crop=320:320"),
+         "-vf", (f"fps={fps},scale=320:320:force_original_aspect_ratio=increase,crop=320:320"),
          "-t", str(_FIG_MAX_SEG), "-q:v", "2", str(pasta / "quadro-%03d.png")],
         capture_output=True, text=True, timeout=180,
     )
     quadros = sorted(pasta.glob("quadro-*.png"))
     if res.returncode != 0 or not quadros:
         raise RuntimeError(f"ffmpeg falhou em {origem.name}: {res.stderr.strip()[-300:]}")
-    return quadros
+    return quadros, fps
 
 
 def _fig_processar(origem: Path, destino: Path) -> Path:
@@ -1993,15 +2013,31 @@ def _fig_processar(origem: Path, destino: Path) -> Path:
             for im in imagens:
                 im.close()
     with tempfile.TemporaryDirectory(prefix="fig-") as tmpdir:
-        imagens = []
-        try:
-            for q in _fig_quadros_video(origem, Path(tmpdir)):
+
+        def _montar(fps_forcado: int | None = None) -> tuple[list, int]:
+            quadros, fps = _fig_quadros_video(origem, Path(tmpdir), fps_forcado)
+            montadas = []
+            for q in quadros:
                 with Image.open(q) as im:
-                    imagens.append(_fig_quadrado(im))
-            return _fig_tentar_apng(imagens, destino)
-        finally:
+                    montadas.append(_fig_quadrado(im))
+            return montadas, fps
+
+        imagens, fps = _montar()
+        try:
+            return _fig_tentar_apng(imagens, destino, fps=fps)
+        except RuntimeError:
+            if fps != 60:
+                raise
+            # 60fps nao coube nem no limite: tenta 30fps, ainda com a
+            # janela cheia — melhor que falhar.
             for im in imagens:
                 im.close()
+            imagens, _ = _montar(fps_forcado=_FIG_FPS)
+            try:
+                return _fig_tentar_apng(imagens, destino, fps=_FIG_FPS)
+            finally:
+                for im in imagens:
+                    im.close()
 
 
 def _fig_cargo_normalizado(nome: str) -> str:
