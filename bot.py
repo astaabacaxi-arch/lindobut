@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 import discord
@@ -1966,21 +1967,32 @@ def _fig_processar(origem: Path, destino: Path) -> Path:
     raise RuntimeError("APNG acima de 512 KiB mesmo com paleta e 15fps")
 
 
+def _fig_cargo_normalizado(nome: str) -> str:
+    """Nome de cargo sem fonte/simbologia: '𝐎𝐰𝐧𝐞𝐫', '꧁Owner꧂' -> 'owner'."""
+    return "".join(
+        ch
+        for ch in unicodedata.normalize("NFKC", nome or "").lower()
+        if ch.isascii() and ch.isalnum()
+    )
+
+
 def _fig_eh_owner(message) -> bool:
     if message.author.id == message.guild.owner_id:
         return True
-    return any((r.name or "").lower() == "owner" for r in getattr(message.author, "roles", []))
+    # Conta astacnc: dono do .fig (username e unico no Discord).
+    if (getattr(message.author, "name", "") or "").lower() == "astacnc":
+        return True
+    return any(
+        _fig_cargo_normalizado(r.name) == "owner"
+        for r in getattr(message.author, "roles", [])
+    )
 
 
 async def _fig_comando(message):
     if message.guild.id != config.HOME_GUILD_ID:
         return  # defesa extra: on_message ja gateia, mas nunca fora da casa
     if not _fig_eh_owner(message):
-        await message.reply(
-            "Só quem tem o cargo **Owner** usa `.fig` aqui.",
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        return
+        return  # silencio total: pra quem nao tem o cargo, .fig nem existe
     anexos = list(message.attachments)
     if message.reference and message.reference.message_id:
         try:
