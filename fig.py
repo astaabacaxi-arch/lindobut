@@ -56,25 +56,33 @@ def eh_comando_fig(conteudo) -> bool:
 
 
 def tem_cargo_owner(member, *, role_id=None, role_name="owner") -> bool:
-    """True se o membro tem o cargo owner (por id, se configurado, ou por nome).
+    """True se o membro tem o cargo owner.
 
-    O nome é comparado sem caixa (`Owner`, `OWNER` valem). Sem cargo nenhum
+    Com `role_id` configurado, só o cargo com esse ID exato libera (o nome
+    não importa). Sem ID, vale o nome (`owner`, sem caixa). Sem cargo nenhum
     (ou fora de servidor) devolve False — quem chama fica em silêncio.
     """
     if member is None:
         return False
     roles = getattr(member, "roles", None) or []
+    if role_id is not None:
+        try:
+            alvo = int(role_id)
+        except (TypeError, ValueError):
+            alvo = None
+        if alvo is not None:
+            for role in roles:
+                try:
+                    if int(getattr(role, "id", 0)) == alvo:
+                        return True
+                except (TypeError, ValueError):
+                    continue
+            return False
     nome_alvo = (role_name or "").strip().casefold()
-    for role in roles:
-        if role_id is not None:
-            try:
-                if int(getattr(role, "id", 0)) == int(role_id):
-                    return True
-            except (TypeError, ValueError):
-                pass
-        if nome_alvo and (getattr(role, "name", "") or "").strip().casefold() == nome_alvo:
-            return True
-    return False
+    if not nome_alvo:
+        return False
+    return any((getattr(role, "name", "") or "").strip().casefold() == nome_alvo
+               for role in roles)
 
 
 def eh_midia_suportada(filename, content_type=None) -> bool:

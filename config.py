@@ -16,7 +16,9 @@ DB_PATH = os.getenv("DB_PATH", "dados.db")
 # Só funciona pra quem tem o cargo abaixo; qualquer outra pessoa que tentar
 # é simplesmente ignorada (nenhum aviso, nenhuma mensagem de erro).
 FIG_OWNER_ROLE_NAME = os.getenv("FIG_OWNER_ROLE_NAME", "owner")
-_raw_fig_role_id = os.getenv("FIG_OWNER_ROLE_ID", "").strip()
+# Cargo owner identificado pelo ID (o cargo fica definido em outra fonte/servidor;
+# com o ID configurado, só esse cargo exato libera o .fig — ver fig.tem_cargo_owner).
+_raw_fig_role_id = os.getenv("FIG_OWNER_ROLE_ID", "1580314169297600613").strip()
 try:
     FIG_OWNER_ROLE_ID = int(_raw_fig_role_id) if _raw_fig_role_id else None
 except ValueError:
