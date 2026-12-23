@@ -32,9 +32,11 @@ nodes = [
 import shutil as _shutil
 import unicodedata as _unicodedata
 
+import re as _re
+
 namespace = {
     "Path": Path, "tempfile": _tempfile, "subprocess": subprocess,
-    "shutil": _shutil, "unicodedata": _unicodedata,
+    "shutil": _shutil, "unicodedata": _unicodedata, "re": _re,
 }
 exec(compile(ast.Module(body=nodes, type_ignores=[]), "bot.py", "exec"), namespace)
 _fig_nome = namespace["_fig_nome"]
@@ -200,7 +202,8 @@ class QuadradoEAnimadoTests(unittest.TestCase):
                  "-pix_fmt", "yuv420p", str(video)],
                 capture_output=True, check=True, timeout=120,
             )
-            quadros = namespace["_fig_quadros_video"](video, tmp / "q")
+            quadros, fps = namespace["_fig_quadros_video"](video, tmp / "q")
+            self.assertEqual(fps, 30)
             self.assertEqual(len(quadros), 60)  # 2s a 30fps
             from PIL import Image
 
