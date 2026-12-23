@@ -16,4 +16,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: python -m py_compile bot.py db.py config.py
+      - run: python -m py_compile bot.py db.py config.py fig.py antiflood.py
