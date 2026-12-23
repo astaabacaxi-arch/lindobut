@@ -245,6 +245,36 @@ class QuadradoEAnimadoTests(unittest.TestCase):
                 self.assertGreaterEqual(getattr(im, "n_frames", 1), 2)
             self.assertLessEqual(destino.stat().st_size, namespace["_FIG_LIMITE"])
 
+    def test_tentar_apng_reduz_fps_para_preservar_duracao(self):
+        # Video de 30fps que nao cabe na janela cheia: a escada reduz o
+        # fps (30 -> 15) em vez de cortar a duracao — igual as
+        # figurinhas originais (10, 12, 20, 24, 30fps).
+        try:
+            import imageio_ffmpeg
+
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            self.skipTest("imageio-ffmpeg nao instalado")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            video = tmp / "testsrc30.mp4"
+            subprocess.run(
+                [ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=duration=2:size=640x480:rate=30",
+                 "-pix_fmt", "yuv420p", str(video)],
+                capture_output=True, check=True, timeout=120,
+            )
+            destino = tmp / "reduzido.png"
+            namespace["_fig_processar"](video, destino)
+            from PIL import Image
+
+            with Image.open(destino) as im:
+                self.assertEqual(im.size, (320, 320))
+                self.assertEqual(im.mode, "RGB")
+                self.assertGreaterEqual(im.n_frames, 2)
+                # duracao preservada (~2s) com fps reduzido (66.67ms/quadro)
+                self.assertAlmostEqual(im.info["duration"], 66.66666666666667, places=5)
+            self.assertLessEqual(destino.stat().st_size, namespace["_FIG_LIMITE"])
+
     def test_video_extrai_30fps_ja_em_320(self):
         try:
             import imageio_ffmpeg
