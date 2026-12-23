@@ -21,6 +21,7 @@ _consts = {
 _funcs = {
     "_fig_nome", "_fig_normalizar", "_fig_decodificar", "_fig_quadrado",
     "_fig_salvar_apng", "_fig_quadros_gif", "_fig_quadros_video", "_fig_processar",
+    "_fig_cargo_normalizado", "_fig_eh_owner",
 }
 nodes = [
     node for node in tree.body
@@ -29,13 +30,60 @@ nodes = [
     or (isinstance(node, ast.FunctionDef) and node.name in _funcs)
 ]
 import shutil as _shutil
+import unicodedata as _unicodedata
 
-namespace = {"Path": Path, "tempfile": _tempfile, "subprocess": subprocess, "shutil": _shutil}
+namespace = {
+    "Path": Path, "tempfile": _tempfile, "subprocess": subprocess,
+    "shutil": _shutil, "unicodedata": _unicodedata,
+}
 exec(compile(ast.Module(body=nodes, type_ignores=[]), "bot.py", "exec"), namespace)
 _fig_nome = namespace["_fig_nome"]
 _fig_normalizar = namespace["_fig_normalizar"]
 _fig_decodificar = namespace["_fig_decodificar"]
 _FIG_BASE = namespace["_FIG_BASE"]
+_fig_cargo_normalizado = namespace["_fig_cargo_normalizado"]
+_fig_eh_owner = namespace["_fig_eh_owner"]
+
+
+class OwnerFigTests(unittest.TestCase):
+    def _msg(self, roles, *, user_id=1, name="membro", owner_id=999):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            author=SimpleNamespace(
+                id=user_id, name=name,
+                roles=[SimpleNamespace(name=r) for r in roles],
+            ),
+            guild=SimpleNamespace(owner_id=owner_id),
+        )
+
+    def test_cargo_owner_em_qualquer_fonte(self):
+        for fonte in (
+            "Owner", "OWNER", "owner ", "𝐎𝐰𝐧𝐞𝐫", "𝕆𝕨𝕟𝕖𝕣",
+            "𝔒𝔴𝔫𝔢𝔯", "𝒪𝓌𝓃𝑒𝓇", "Ｏｗｎｅｒ", "ⓞⓦⓝⓔⓡ",
+            "꧁Owner꧂", "★ Owner ★", "𝖮𝗐𝗇𝖾𝗋",
+        ):
+            self.assertEqual(_fig_cargo_normalizado(fonte), "owner", fonte)
+            self.assertTrue(_fig_eh_owner(self._msg([fonte])), fonte)
+
+    def test_outros_cargos_nao_passam(self):
+        for cargo in ("Admin", "Moderador", "Member", "Owner2", ""):
+            self.assertFalse(_fig_eh_owner(self._msg([cargo])), cargo)
+
+    def test_dono_do_server_e_conta_astacnc_passam(self):
+        self.assertTrue(_fig_eh_owner(self._msg([], user_id=999)))
+        self.assertTrue(_fig_eh_owner(self._msg(["Member"], name="astacnc")))
+        self.assertFalse(_fig_eh_owner(self._msg(["Member"], name="astacnc2")))
+
+    def test_sem_cargo_e_silencio_total(self):
+        # O ramo de nao-owner em _fig_comando tem que ser um retorno seco:
+        # sem reply, sem apagar, sem nada — pra membro normal nao existe.
+        fn = next(n for n in tree.body
+                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "_fig_comando")
+        primeiro = fn.body[1]  # 0 = checagem de guild, 1 = checagem de owner
+        self.assertIsInstance(primeiro, ast.If)
+        self.assertEqual(len(primeiro.body), 1)
+        self.assertIsInstance(primeiro.body[0], ast.Return)
 
 
 class NomeFigTests(unittest.TestCase):
