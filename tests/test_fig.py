@@ -51,6 +51,15 @@ class CargoOwnerTests(unittest.TestCase):
         self.assertTrue(fig.tem_cargo_owner(membro, role_id=12345))
         self.assertFalse(fig.tem_cargo_owner(membro, role_id=999))
 
+    def test_com_id_configurado_so_o_id_exato_libera(self):
+        dono = Membro(Cargo("nome qualquer", id=1580314169297600613))
+        self.assertTrue(fig.tem_cargo_owner(dono, role_id=1580314169297600613))
+        # outro cargo chamado "owner" (ID diferente) NÃO libera com ID configurado
+        homonimo = Membro(Cargo("owner", id=999))
+        self.assertFalse(fig.tem_cargo_owner(homonimo, role_id=1580314169297600613))
+        # sem ID configurado, o nome volta a valer
+        self.assertTrue(fig.tem_cargo_owner(homonimo))
+
 
 class MidiaTests(unittest.TestCase):
     def test_extensoes_e_tipos(self):
