@@ -1850,6 +1850,8 @@ def _fig_quadrado(im):
     """Recorte central quadrado (nunca estica) e resize pra 320x320 RGB."""
     from PIL import Image
 
+    if im.size == (320, 320):  # ffmpeg ja cortou: so normaliza o modo
+        return im.convert("RGB")
     im = im.convert("RGB")
     lado = min(im.width, im.height)
     x = (im.width - lado) // 2
@@ -1857,15 +1859,12 @@ def _fig_quadrado(im):
     return im.crop((x, y, x + lado, y + lado)).resize((320, 320), Image.LANCZOS)
 
 
-def _fig_salvar_apng(quadros: list[Path], destino: Path, *, fps: int, paleta: bool) -> Path:
+def _fig_apng(imagens: list, destino: Path, *, fps: int, paleta: bool) -> Path:
+    """APNG a partir de imagens ja quadradas 320x320 (sem tocar em disco)."""
     from PIL import Image
 
-    imagens = []
     convertidas = []
     try:
-        for q in quadros:
-            with Image.open(q) as im:
-                imagens.append(_fig_quadrado(im))
         if paleta:
             convertidas = [im.convert("P", palette=Image.ADAPTIVE, colors=256) for im in imagens]
             convertidas[0].save(
@@ -1878,16 +1877,28 @@ def _fig_salvar_apng(quadros: list[Path], destino: Path, *, fps: int, paleta: bo
                 duration=round(1000 / fps), loop=0,
             )
     finally:
-        for im in imagens + convertidas:
+        for im in convertidas:
             im.close()
     return destino
 
 
-def _fig_quadros_gif(origem: Path, pasta: Path) -> list[Path]:
-    """GIF -> quadros PNG 320x320 na grade de 30fps (ate _FIG_MAX_SEG s)."""
+def _fig_tentar_apng(imagens: list, destino: Path) -> Path:
+    """30fps -> 30fps paleta -> 15fps paleta, ate caber nos 512 KiB."""
+    for fps, paleta, passo in ((_FIG_FPS, False, 1), (_FIG_FPS, True, 1), (15, True, 2)):
+        _fig_apng(imagens[::passo], destino, fps=fps, paleta=paleta)
+        if destino.stat().st_size <= _FIG_LIMITE:
+            return destino
+        destino.unlink(missing_ok=True)
+    raise RuntimeError("APNG acima de 512 KiB mesmo com paleta e 15fps")
+
+
+def _fig_quadros_gif(origem: Path) -> list:
+    """GIF -> imagens quadradas 320x320 na grade de 30fps, em memoria.
+
+    Sem escrever PNG intermediario: cada quadro-fonte e recortado uma vez
+    e os 30fps referenciam o mesmo objeto (duplicado de proposito)."""
     from PIL import Image
 
-    pasta.mkdir(parents=True, exist_ok=True)
     with Image.open(origem) as gif:
         try:
             total = gif.n_frames
@@ -1899,26 +1910,16 @@ def _fig_quadros_gif(origem: Path, pasta: Path) -> list[Path]:
             frames.append(_fig_quadrado(gif.convert("RGB")))
             inicios.append(t)
             t += ((gif.info.get("duration") or 100) / 1000.0)
-    try:
-        if len(frames) < 2:  # GIF de um so quadro: vira imagem estatica
-            destino = pasta / "quadro-000.png"
-            frames[0].save(destino, "PNG")
-            return [destino]
-        quadros: list[Path] = []
-        for k in range(int(_FIG_MAX_SEG * _FIG_FPS)):
-            alvo = k / _FIG_FPS
-            escolhido = max((j for j, inicio in enumerate(inicios) if inicio <= alvo + 1e-9), default=0)
-            destino = pasta / f"quadro-{k:03d}.png"
-            frames[escolhido].save(destino, "PNG")
-            quadros.append(destino)
-        return quadros
-    finally:
-        for im in frames:
-            im.close()
+    if len(frames) < 2:  # GIF de um so quadro: vira imagem estatica
+        return frames
+    return [
+        frames[max((j for j, inicio in enumerate(inicios) if inicio <= k / _FIG_FPS + 1e-9), default=0)]
+        for k in range(int(_FIG_MAX_SEG * _FIG_FPS))
+    ]
 
 
 def _fig_quadros_video(origem: Path, pasta: Path) -> list[Path]:
-    """MP4 e afins -> quadros PNG na grade de 30fps via ffmpeg."""
+    """MP4 e afins -> quadros ja cortados em 320x320 via ffmpeg (30fps)."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         import imageio_ffmpeg
@@ -1926,7 +1927,8 @@ def _fig_quadros_video(origem: Path, pasta: Path) -> list[Path]:
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     pasta.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(
-        [ffmpeg, "-y", "-i", str(origem), "-vf", f"fps={_FIG_FPS}",
+        [ffmpeg, "-y", "-i", str(origem),
+         "-vf", (f"fps={_FIG_FPS},scale=320:320:force_original_aspect_ratio=increase,crop=320:320"),
          "-t", str(_FIG_MAX_SEG), "-q:v", "2", str(pasta / "quadro-%03d.png")],
         capture_output=True, text=True, timeout=180,
     )
@@ -1939,8 +1941,8 @@ def _fig_quadros_video(origem: Path, pasta: Path) -> list[Path]:
 def _fig_processar(origem: Path, destino: Path) -> Path:
     """GIF/MP4 -> APNG quadrada 320x320. Nunca vira foto se a fonte animar.
 
-    Tenta 30fps normal, 30fps com paleta e, por ultimo, 15fps com paleta
-    pra caber nos 512 KiB — sempre animada, so imagem estatica vira PNG."""
+    Um so corte/resize por quadro, sem PNG intermediario em disco no GIF;
+    o ffmpeg ja entrega o MP4 cortado em 320. So imagem estatica vira PNG."""
     from PIL import Image
 
     sufixo = origem.suffix.lower()
@@ -1950,21 +1952,26 @@ def _fig_processar(origem: Path, destino: Path) -> Path:
         return destino
     if sufixo not in (".gif",) and sufixo not in _FIG_VIDEO_EXTS:
         raise ValueError(f"formato nao suportado: {sufixo}")
+    if sufixo == ".gif":
+        imagens = _fig_quadros_gif(origem)
+        try:
+            if len(imagens) < 2:  # GIF de um so quadro
+                imagens[0].save(destino, "PNG", optimize=True)
+                return destino
+            return _fig_tentar_apng(imagens, destino)
+        finally:
+            for im in imagens:
+                im.close()
     with tempfile.TemporaryDirectory(prefix="fig-") as tmpdir:
-        if sufixo == ".gif":
-            quadros = _fig_quadros_gif(origem, Path(tmpdir))
-            if len(quadros) < 2:
-                with Image.open(quadros[0]) as im:
-                    _fig_quadrado(im).save(destino, "PNG", optimize=True)
-                return destino
-        else:
-            quadros = _fig_quadros_video(origem, Path(tmpdir))
-        for fps, paleta in ((_FIG_FPS, False), (_FIG_FPS, True), (15, True)):
-            _fig_salvar_apng(quadros, destino, fps=fps, paleta=paleta)
-            if destino.stat().st_size <= _FIG_LIMITE:
-                return destino
-            destino.unlink(missing_ok=True)
-    raise RuntimeError("APNG acima de 512 KiB mesmo com paleta e 15fps")
+        imagens = []
+        try:
+            for q in _fig_quadros_video(origem, Path(tmpdir)):
+                with Image.open(q) as im:
+                    imagens.append(_fig_quadrado(im))
+            return _fig_tentar_apng(imagens, destino)
+        finally:
+            for im in imagens:
+                im.close()
 
 
 def _fig_cargo_normalizado(nome: str) -> str:
@@ -2020,12 +2027,45 @@ async def _fig_comando(message):
     resultados = []
     with tempfile.TemporaryDirectory(prefix="fig-cmd-") as tmpdir:
         tmp = Path(tmpdir)
+        # Conversao em paralelo (ate 3 de uma vez), com progresso no status:
+        # antes era sequencial e a mensagem ficava congelada por 1+ minuto.
+        semaforo = asyncio.Semaphore(3)
+        trava_status = asyncio.Lock()
+        feitos = 0
+        prontos: dict[int, tuple] = {}
+
+        async def _converter(anexo, pasta: Path):
+            nonlocal feitos
+            async with semaforo:
+                try:
+                    pasta.mkdir(parents=True, exist_ok=True)
+                    origem = pasta / f"origem{Path(anexo.filename).suffix.lower() or '.bin'}"
+                    origem.write_bytes(await anexo.read())
+                    destino = pasta / f"{Path(anexo.filename).stem or 'fig'}.apng"
+                    await asyncio.to_thread(_fig_processar, origem, destino)
+                    prontos[anexo.id] = (destino, None)
+                except Exception as e:
+                    prontos[anexo.id] = (None, e)
+                async with trava_status:
+                    feitos += 1
+                    try:
+                        await status.edit(
+                            content=f"Processando... {feitos}/{len(anexos)} figurinha(s) pronta(s)"
+                        )
+                    except Exception:
+                        pass
+
+        await asyncio.gather(*[
+            _converter(anexo, tmp / f"a{i}")
+            for i, anexo in enumerate(anexos)
+        ])
+        # Publicacao na ordem dos anexos, indice livre sequencial.
         for anexo in anexos:
+            destino, erro = prontos.get(anexo.id, (None, RuntimeError("nao processado")))
+            if erro is not None:
+                resultados.append(f"❌ `{anexo.filename}`: {type(erro).__name__}: {str(erro)[:120]}")
+                continue
             try:
-                origem = tmp / f"origem{Path(anexo.filename).suffix.lower() or '.bin'}"
-                origem.write_bytes(await anexo.read())
-                destino = tmp / f"{Path(anexo.filename).stem or 'fig'}.apng"
-                await asyncio.to_thread(_fig_processar, origem, destino)
                 indice = next(i for i in range(100000) if i not in usados)
                 await message.guild.create_sticker(
                     name=_fig_nome(indice),

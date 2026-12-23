@@ -20,8 +20,8 @@ _consts = {
 }
 _funcs = {
     "_fig_nome", "_fig_normalizar", "_fig_decodificar", "_fig_quadrado",
-    "_fig_salvar_apng", "_fig_quadros_gif", "_fig_quadros_video", "_fig_processar",
-    "_fig_cargo_normalizado", "_fig_eh_owner",
+    "_fig_apng", "_fig_tentar_apng", "_fig_quadros_gif", "_fig_quadros_video",
+    "_fig_processar", "_fig_cargo_normalizado", "_fig_eh_owner",
 }
 nodes = [
     node for node in tree.body
@@ -119,22 +119,19 @@ class QuadradoEAnimadoTests(unittest.TestCase):
     def test_gif_vira_grade_30fps_quadrada(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            quadros = namespace["_fig_quadros_gif"](self._gif_teste(tmp), tmp / "q")
+            quadros = namespace["_fig_quadros_gif"](self._gif_teste(tmp))
             self.assertEqual(len(quadros), int(namespace["_FIG_MAX_SEG"] * namespace["_FIG_FPS"]))
-            from PIL import Image
-
-            with Image.open(quadros[0]) as im:
-                self.assertEqual(im.size, (320, 320))
+            self.assertEqual(quadros[0].size, (320, 320))
 
     def test_apng_30fps_e_paleta_preservam_quadros(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            quadros = namespace["_fig_quadros_gif"](self._gif_teste(tmp), tmp / "q")[:30]
+            quadros = namespace["_fig_quadros_gif"](self._gif_teste(tmp))[:30]
             from PIL import Image
 
             for paleta in (False, True):
                 destino = tmp / f"fig-{paleta}.png"
-                namespace["_fig_salvar_apng"](quadros, destino, fps=30, paleta=paleta)
+                namespace["_fig_apng"](quadros, destino, fps=30, paleta=paleta)
                 with Image.open(destino) as im:
                     self.assertEqual(im.size, (320, 320))
                     # animada (o Pillow pode fundir quadros repetidos do GIF
@@ -172,6 +169,28 @@ class QuadradoEAnimadoTests(unittest.TestCase):
                 self.assertEqual(im.size, (320, 320))
                 self.assertGreaterEqual(getattr(im, "n_frames", 1), 2)
             self.assertLess(destino_mp4.stat().st_size, namespace["_FIG_LIMITE"])
+
+    def test_video_extrai_30fps_ja_em_320(self):
+        try:
+            import imageio_ffmpeg
+
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            self.skipTest("imageio-ffmpeg nao instalado")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            video = tmp / "teste.mp4"
+            subprocess.run(
+                [ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=duration=2:size=640x480:rate=10",
+                 "-pix_fmt", "yuv420p", str(video)],
+                capture_output=True, check=True, timeout=120,
+            )
+            quadros = namespace["_fig_quadros_video"](video, tmp / "q")
+            self.assertEqual(len(quadros), 60)  # 2s a 30fps
+            from PIL import Image
+
+            with Image.open(quadros[0]) as im:
+                self.assertEqual(im.size, (320, 320))
 
 
 if __name__ == "__main__":
