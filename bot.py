@@ -1885,9 +1885,18 @@ def _fig_apng(
             ]
             convertidas += fonte
         if paleta:
+            # Uma paleta so para a animacao inteira (APNG suporta so uma
+            # PLTE global): quantizar cada quadro a parte desperdica cores
+            # e infla o arquivo. A paleta vem de um mosaico de amostras.
+            amostras = [im.resize((80, 80), Image.LANCZOS) for im in fonte[::3]]
+            mosaico = Image.new("RGB", (320, 320))
+            for i, amostra in enumerate(amostras[:16]):
+                mosaico.paste(amostra, ((i % 4) * 80, (i // 4) * 80))
+            paleta_global = mosaico.quantize(
+                colors=cores, method=Image.MEDIANCUT, dither=Image.NONE
+            )
             convertidas += [
-                im.convert("P", palette=Image.ADAPTIVE, colors=cores, dither=Image.NONE)
-                for im in fonte
+                im.quantize(palette=paleta_global, dither=Image.NONE) for im in fonte
             ]
             convertidas[-len(fonte):][0].save(
                 destino, "PNG", save_all=True, append_images=convertidas[-len(fonte) + 1:],
@@ -1914,7 +1923,8 @@ def _fig_tentar_apng(imagens: list, destino: Path, *, fps: int = _FIG_FPS) -> Pa
         # (paleta, cores, segundos, mini, blur)  segundos None = janela cheia
         (False, 256, None, 0, 0), (True, 256, None, 0, 0), (True, 128, None, 0, 0),
         (True, 64, None, 0, 0), (True, 32, None, 0, 0), (True, 16, None, 0, 0),
-        (True, 8, None, 0, 0), (True, 8, None, 0, 1), (True, 8, None, 0, 2),
+        (True, 8, None, 0, 0), (True, 4, None, 0, 0),
+        (True, 8, None, 0, 1), (True, 8, None, 0, 2),
         (True, 8, None, 160, 1), (True, 8, None, 160, 2), (True, 4, None, 160, 2),
         (True, 4, None, 120, 2),
         (True, 8, 3, 160, 1), (True, 8, 2, 160, 1), (True, 8, 1, 160, 1),
