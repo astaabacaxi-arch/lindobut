@@ -1,6 +1,0 @@
-# So pra gerar figurinhas (gerar_figurinhas.py). O bot em si usa
-# requirements.txt (discord.py); nao misturar: o bot roda no GitHub Actions
-# e o pipeline roda numa maquina com acesso ao X/ffmpeg.
-Pillow>=10
-yt-dlp>=2024.0
-imageio-ffmpeg>=0.4
