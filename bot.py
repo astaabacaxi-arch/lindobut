@@ -8,12 +8,8 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import subprocess
-import tempfile
 import time
-import unicodedata
-from pathlib import Path
 
 import discord
 from discord import app_commands, ui
@@ -1659,7 +1655,7 @@ LINK_RE = re.compile(
 )
 LIMITE_CHARS = 200   # mensagem normal fica até200 caracteres
 LIMITE_LINHAS = 5    # spam vertical (a/a/a/...) morre acima de5 linhas
-anti_flood = AntiFlood(limite=5, janela=5, cooldown=10)
+anti_flood = AntiFlood()  # limites ficam em antiflood.py
 
 
 def violacoes_filtro(conteudo: str, *, guild_id=None, autor_id=None) -> list:
@@ -1800,410 +1796,21 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
             print(f"[cross] plano B também falhou ({type(e2).__name__}): {e2}", flush=True)
 
 
-# ---------- .fig: figurinha quadrada 30fps, so Owner, so no servidor casa ----------
-# Nome exibido sempre o mesmo; a distincao fica num caractere invisivel
-# por algarismo base-5 (lacuna do algarismo + caractere = valor do digito).
-_FIG_BASE = "".join(("discord.gg/", "it", "inder"))
-_FIG_INVISO = ("\u200b", "\u200c", "\u200d", "\ufeff", "\u2060")
-_FIG_FPS = 30  # padrao quando a fonte nao informa fps (o .fig usa o fps da fonte)
-_FIG_MAX_SEG = 5.0  # limite de duracao de APNG no Discord
-_FIG_LIMITE = 512 * 1024
-_FIG_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".m4v"}
-_FIG_IMAGEM_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-
-
-def _fig_nome(indice: int) -> str:
-    """Nome exibivel igual (_FIG_BASE) e distinto por indice, com invisiveis."""
-    if not isinstance(indice, int) or indice < 0:
-        raise ValueError(f"indice invalido: {indice!r}")
-    lacunas: dict[int, list[str]] = {}
-    resto, posicao = indice, 0
-    while True:
-        lacunas[posicao] = [_FIG_INVISO[resto % 5]]
-        resto //= 5
-        posicao += 1
-        if not resto:
-            break
-    partes: list[str] = []
-    for i, ch in enumerate(_FIG_BASE):
-        partes.extend(lacunas.get(i, ()))
-        partes.append(ch)
-    partes.extend(lacunas.get(len(_FIG_BASE), ()))
-    return "".join(partes)
-
-
-def _fig_normalizar(nome: str) -> str:
-    return "".join(ch for ch in nome if ch not in _FIG_INVISO)
-
-
-def _fig_decodificar(nome: str) -> int | None:
-    """Indice de um nome invisivel de _FIG_BASE, ou None se nao for um."""
-    if _fig_normalizar(nome) != _FIG_BASE:
-        return None
-    digitos = [ch for ch in nome if ch in _FIG_INVISO]
-    if not digitos:
-        return None
-    return sum(_FIG_INVISO.index(ch) * (5 ** k) for k, ch in enumerate(digitos))
-
-
-def _fig_quadrado(im):
-    """Recorte central quadrado (nunca estica) e resize pra 320x320 RGB."""
-    from PIL import Image
-
-    if im.size == (320, 320):  # ffmpeg ja cortou: so normaliza o modo
-        return im.convert("RGB")
-    im = im.convert("RGB")
-    lado = min(im.width, im.height)
-    x = (im.width - lado) // 2
-    y = (im.height - lado) // 2
-    return im.crop((x, y, x + lado, y + lado)).resize((320, 320), Image.LANCZOS)
-
-
-def _fig_chunk(typ: bytes, data: bytes) -> bytes:
-    """Chunk PNG (tipo + dados + CRC32)."""
-    import struct, zlib
-
-    return (
-        struct.pack(">I", len(data)) + typ + data
-        + struct.pack(">I", zlib.crc32(typ + data) & 0xFFFFFFFF)
-    )
-
-
-def _fig_linhas(im) -> bytes:
-    """Bytes crus de uma imagem RGB, filtro 0 (None) em todas as linhas —
-    o mesmo filtro das figurinhas originais."""
-    w, h = im.size
-    raw = im.tobytes()
-    stride = w * 3
-    return b"".join(b"\x00" + raw[y * stride:(y + 1) * stride] for y in range(h))
-
-
-def _fig_apng_delta(imagens: list, destino: Path, *, fps: int) -> Path:
-    """APNG RGB 320x320 com delta — o metodo das figurinhas originais.
-
-    Quadro 0 completo; cada quadro seguinte guarda so a caixa da mudanca
-    (bbox) e os pixels que nao mudaram viram preto, marcado como
-    transparente via tRNS, com blend=1 sobre o quadro anterior. Cor
-    original, sem paleta, sem blur, sem downscale. Quadros identicos
-    fundem no delay do anterior (a duracao se acumula)."""
-    import struct, zlib
-    from PIL import Image, ImageChops
-
-    den = max(1, int(round(fps)))
-    partes: list[bytes] = []
-    seq = 0
-    escritos = 0
-    ultimo_fctl = -1  # indice do ultimo fcTL em `partes`
-    delay = 1  # delay acumulado (em 1/fps) do ultimo quadro escrito
-
-    def fctl(w, h, x, y, delay_num):
-        nonlocal seq, ultimo_fctl
-        partes.append(_fig_chunk(b"fcTL", struct.pack(
-            ">IIIIIHHBB", seq, w, h, x, y, delay_num, den, 0, 1)))
-        ultimo_fctl = len(partes) - 1
-        seq += 1
-
-    primeiro = imagens[0].convert("RGB")
-    fctl(primeiro.width, primeiro.height, 0, 0, 1)
-    partes.append(_fig_chunk(b"IDAT", zlib.compress(_fig_linhas(primeiro), 9)))
-    escritos = 1
-    anterior = primeiro
-    for atual in imagens[1:]:
-        bbox = ImageChops.difference(anterior, atual).getbbox()
-        if bbox is None:  # identico: so estende o delay do anterior
-            delay += 1
-            seq_, w, h, x, y, _dn, dd, dis, bl = struct.unpack(
-                ">IIIIIHHBB", partes[ultimo_fctl][8:-4])
-            partes[ultimo_fctl] = _fig_chunk(b"fcTL", struct.pack(
-                ">IIIIIHHBB", seq_, w, h, x, y, delay, dd, dis, bl))
-            continue
-        x0, y0, x1, y1 = bbox
-        diff = ImageChops.difference(anterior.crop(bbox), atual.crop(bbox))
-        mascara = diff.convert("L").point(lambda v: 255 if v else 0)
-        delta = Image.composite(
-            atual.crop(bbox), Image.new("RGB", (x1 - x0, y1 - y0)), mascara)
-        fctl(x1 - x0, y1 - y0, x0, y0, delay)
-        delay = 1
-        partes.append(_fig_chunk(b"fdAT", struct.pack(">I", seq)
-                                 + zlib.compress(_fig_linhas(delta), 9)))
-        seq += 1
-        escritos += 1
-        anterior = atual
-    with open(destino, "wb") as fh:
-        fh.write(b"\x89PNG\r\n\x1a\n")
-        fh.write(_fig_chunk(b"IHDR", struct.pack(
-            ">IIBBBBB", primeiro.width, primeiro.height, 8, 2, 0, 0, 0)))
-        fh.write(_fig_chunk(b"acTL", struct.pack(">II", escritos, 0)))
-        fh.write(_fig_chunk(b"tRNS", struct.pack(">HHH", 0, 0, 0)))
-        for parte in partes:
-            fh.write(parte)
-        fh.write(_fig_chunk(b"IEND", b""))
-    return destino
-
-
-def _fig_tentar_apng(imagens: list, destino: Path, *, fps: int = _FIG_FPS) -> Path:
-    """APNG delta RGB ate caber nos 512 KiB — nunca muda a cor.
-
-    Primeiro o fps da fonte na janela cheia. Se estourar, reduz o fps
-    (metade, um terco, um quarto — ate 10fps, igual as figurinhas
-    originais) mantendo cor, resolucao e duracao, em vez de cortar a
-    janela para fracoes de segundo. So no desespero encurta a janela.
-    Sem paleta, sem blur, sem downscale."""
-    tentativas = (
-        (1, None), (1, 3), (1, 2),
-        (2, None), (2, 3), (2, 2),
-        (3, None), (3, 3), (3, 2),
-        (4, 3), (4, 2), (4, 1),
-    )
-    custo = 0.0  # bytes por quadro da tentativa anterior que estourou
-    for step, segundos in tentativas:
-        fps_eff = fps / step
-        if fps_eff < 10:  # as originais nunca descem de 10fps
-            continue
-        sub = imagens[::step]
-        if segundos:
-            sub = sub[: int(segundos * fps_eff)]
-        if len(sub) < 2:
-            continue
-        if custo and len(sub) * custo > _FIG_LIMITE * 1.2:
-            continue  # previsivelmente estoura: pula a tentativa
-        _fig_apng_delta(sub, destino, fps=fps_eff)
-        if destino.stat().st_size <= _FIG_LIMITE:
-            return destino
-        custo = max(custo, destino.stat().st_size / len(sub))
-        destino.unlink(missing_ok=True)
-    # Ultimo recurso: primeiros quadros do menor fps permitido.
-    step_final = max(1, fps // 10)
-    for n in (12, 8, 4, 2):
-        sub = imagens[::step_final][:n]
-        if len(sub) < 2:
-            continue
-        _fig_apng_delta(sub, destino, fps=fps / step_final)
-        if destino.stat().st_size <= _FIG_LIMITE:
-            return destino
-        destino.unlink(missing_ok=True)
-    raise RuntimeError(
-        f"APNG acima de 512 KiB mesmo com 2 quadros em RGB delta"
-    )
-
-
-def _fig_quadros_gif(origem: Path) -> list:
-    """GIF -> imagens quadradas 320x320 na grade de 30fps, em memoria.
-
-    Sem escrever PNG intermediario: cada quadro-fonte e recortado uma vez
-    e os 30fps referenciam o mesmo objeto (duplicado de proposito)."""
-    from PIL import Image
-
-    with Image.open(origem) as gif:
-        try:
-            total = gif.n_frames
-        except Exception:
-            total = 1
-        frames, inicios, t = [], [], 0.0
-        for i in range(total):
-            gif.seek(i)
-            frames.append(_fig_quadrado(gif.convert("RGB")))
-            inicios.append(t)
-            t += ((gif.info.get("duration") or 100) / 1000.0)
-    if len(frames) < 2:  # GIF de um so quadro: vira imagem estatica
-        return frames
-    return [
-        frames[max((j for j, inicio in enumerate(inicios) if inicio <= k / _FIG_FPS + 1e-9), default=0)]
-        for k in range(int(_FIG_MAX_SEG * _FIG_FPS))
+def _chave_sem_texto(message) -> str:
+    """Identifica mensagem sem texto (figurinha, arquivo, encaminhada) pro anti-flood."""
+    partes = [f"sticker:{s.id}" for s in message.stickers]
+    partes += [f"arquivo:{a.filename}:{a.size}" for a in message.attachments]
+    partes += [
+        f"encaminhada:{getattr(snap, 'content', '')}"
+        for snap in getattr(message, "message_snapshots", None) or []
     ]
-
-
-def _fig_quadros_video(origem: Path, pasta: Path, fps_forcado: int | None = None) -> tuple[list[Path], int]:
-    """MP4 e afins -> quadros cortados em 320x320 via ffmpeg.
-
-    Detecta o fps da fonte e extrai nele (arredondado, entre 5 e 60) —
-    igual as figurinhas originais, que guardam o fps de origem (8, 12,
-    20, 24, 30...). Retorna (quadros, fps_usado)."""
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        import imageio_ffmpeg
-
-        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    fps = fps_forcado
-    if fps is None:
-        probe = subprocess.run(
-            [ffmpeg, "-hide_banner", "-i", str(origem)],
-            capture_output=True, text=True, timeout=60,
-        )
-        m = re.search(r"([\d.]+)\s+fps", probe.stderr)
-        if m:
-            fps = max(5, min(60, int(round(float(m.group(1))))))
-        else:
-            fps = _FIG_FPS
-    pasta.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(
-        [ffmpeg, "-y", "-i", str(origem),
-         "-vf", (f"fps={fps},scale=320:320:force_original_aspect_ratio=increase,crop=320:320"),
-         "-t", str(_FIG_MAX_SEG), "-q:v", "2", str(pasta / "quadro-%03d.png")],
-        capture_output=True, text=True, timeout=180,
-    )
-    quadros = sorted(pasta.glob("quadro-*.png"))
-    if res.returncode != 0 or not quadros:
-        raise RuntimeError(f"ffmpeg falhou em {origem.name}: {res.stderr.strip()[-300:]}")
-    return quadros, fps
-
-
-def _fig_processar(origem: Path, destino: Path) -> Path:
-    """GIF/MP4 -> APNG quadrada 320x320. Nunca vira foto se a fonte animar.
-
-    Um so corte/resize por quadro, sem PNG intermediario em disco no GIF;
-    o ffmpeg ja entrega o MP4 cortado em 320. So imagem estatica vira PNG."""
-    from PIL import Image
-
-    sufixo = origem.suffix.lower()
-    if sufixo in _FIG_IMAGEM_EXTS:
-        with Image.open(origem) as im:
-            _fig_quadrado(im).save(destino, "PNG", optimize=True)
-        return destino
-    if sufixo not in (".gif",) and sufixo not in _FIG_VIDEO_EXTS:
-        raise ValueError(f"formato nao suportado: {sufixo}")
-    if sufixo == ".gif":
-        imagens = _fig_quadros_gif(origem)
-        try:
-            if len(imagens) < 2:  # GIF de um so quadro
-                imagens[0].save(destino, "PNG", optimize=True)
-                return destino
-            return _fig_tentar_apng(imagens, destino)
-        finally:
-            for im in imagens:
-                im.close()
-    with tempfile.TemporaryDirectory(prefix="fig-") as tmpdir:
-        quadros, fps = _fig_quadros_video(origem, Path(tmpdir))
-        imagens = []
-        try:
-            for q in quadros:
-                with Image.open(q) as im:
-                    imagens.append(_fig_quadrado(im))
-            return _fig_tentar_apng(imagens, destino, fps=fps)
-        finally:
-            for im in imagens:
-                im.close()
-
-
-def _fig_cargo_normalizado(nome: str) -> str:
-    """Nome de cargo sem fonte/simbologia: '𝐎𝐰𝐧𝐞𝐫', '꧁Owner꧂' -> 'owner'."""
-    return "".join(
-        ch
-        for ch in unicodedata.normalize("NFKC", nome or "").lower()
-        if ch.isascii() and ch.isalnum()
-    )
-
-
-def _fig_eh_owner(message) -> bool:
-    if message.author.id == message.guild.owner_id:
-        return True
-    # Conta astacnc: dono do .fig (username e unico no Discord).
-    if (getattr(message.author, "name", "") or "").lower() == "astacnc":
-        return True
-    return any(
-        _fig_cargo_normalizado(r.name) == "owner"
-        for r in getattr(message.author, "roles", [])
-    )
-
-
-async def _fig_comando(message):
-    if message.guild.id != config.HOME_GUILD_ID:
-        return  # defesa extra: on_message ja gateia, mas nunca fora da casa
-    if not _fig_eh_owner(message):
-        return  # silencio total: pra quem nao tem o cargo, .fig nem existe
-    anexos = list(message.attachments)
-    if message.reference and message.reference.message_id:
-        try:
-            respondida = await message.channel.fetch_message(message.reference.message_id)
-        except Exception:
-            respondida = None
-        if respondida is not None:
-            anexos += [a for a in respondida.attachments if a not in anexos]
-    if not anexos:
-        await message.reply(
-            "Anexa um GIF ou MP4 junto com o `.fig` (pode mandar varios de uma vez).",
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        return
-    status = await message.channel.send(
-        f"Processando {len(anexos)} arquivo(s) em figurinha quadrada 30fps...",
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
-    try:
-        existentes = {s.name: s for s in await message.guild.fetch_stickers()}
-    except Exception as e:
-        print(f"[.fig] erro listando stickers: {e}", flush=True)
-        existentes = {}
-    usados = {idx for n in existentes if (idx := _fig_decodificar(n)) is not None}
-    resultados = []
-    with tempfile.TemporaryDirectory(prefix="fig-cmd-") as tmpdir:
-        tmp = Path(tmpdir)
-        # Conversao em paralelo (ate 3 de uma vez), com progresso no status:
-        # antes era sequencial e a mensagem ficava congelada por 1+ minuto.
-        semaforo = asyncio.Semaphore(3)
-        trava_status = asyncio.Lock()
-        feitos = 0
-        prontos: dict[int, tuple] = {}
-
-        async def _converter(anexo, pasta: Path):
-            nonlocal feitos
-            async with semaforo:
-                try:
-                    pasta.mkdir(parents=True, exist_ok=True)
-                    origem = pasta / f"origem{Path(anexo.filename).suffix.lower() or '.bin'}"
-                    origem.write_bytes(await anexo.read())
-                    destino = pasta / f"{Path(anexo.filename).stem or 'fig'}.apng"
-                    await asyncio.to_thread(_fig_processar, origem, destino)
-                    prontos[anexo.id] = (destino, None)
-                except Exception as e:
-                    prontos[anexo.id] = (None, e)
-                async with trava_status:
-                    feitos += 1
-                    try:
-                        await status.edit(
-                            content=f"Processando... {feitos}/{len(anexos)} figurinha(s) pronta(s)"
-                        )
-                    except Exception:
-                        pass
-
-        await asyncio.gather(*[
-            _converter(anexo, tmp / f"a{i}")
-            for i, anexo in enumerate(anexos)
-        ])
-        # Publicacao na ordem dos anexos, indice livre sequencial.
-        for anexo in anexos:
-            destino, erro = prontos.get(anexo.id, (None, RuntimeError("nao processado")))
-            if erro is not None:
-                resultados.append(f"❌ `{anexo.filename}`: {type(erro).__name__}: {str(erro)[:120]}")
-                continue
-            try:
-                indice = next(i for i in range(100000) if i not in usados)
-                await message.guild.create_sticker(
-                    name=_fig_nome(indice),
-                    description=_FIG_BASE,
-                    emoji="😄",
-                    file=discord.File(str(destino)),
-                )
-                usados.add(indice)
-                resultados.append(f"✅ `{anexo.filename}` -> figurinha #{indice}")
-            except Exception as e:
-                resultados.append(f"❌ `{anexo.filename}`: {type(e).__name__}: {str(e)[:120]}")
-    try:
-        await status.edit(
-            content="\n".join([f"`.fig` pronto ({len(resultados)} arquivo(s)):"] + resultados)
-        )
-    except Exception:
-        await message.channel.send("\n".join(resultados), allowed_mentions=discord.AllowedMentions.none())
+    return "|".join(partes)
 
 
 @bot.event
 async def on_message(message: discord.Message):
     # bots são isentos
     if message.author.bot or message.guild is None:
-        return
-    # .fig: so no servidor casa e so com o cargo Owner (gate dentro do handler).
-    if message.guild.id == config.HOME_GUILD_ID and (message.content or "").startswith(".fig"):
-        await _fig_comando(message)
         return
     # No servidor "casa" o filtro vale no servidor inteiro.
     # Em qualquer outro servidor, só atua nos canais privados de match,
@@ -2214,8 +1821,15 @@ async def on_message(message: discord.Message):
         message.content or "", guild_id=message.guild.id, autor_id=message.author.id
     )
     # O anti-flood é exclusivo do servidor do dono; não afeta outros servidores.
-    if message.guild.id == 1580306188665622793 and anti_flood.bloqueada(message.channel.id, message.author.id):
-        motivos.append("flood")
+    if message.guild.id == 1580306188665622793:
+        flood = anti_flood.avaliar(
+            message.channel.id,
+            message.author.id,
+            message.content or "",
+            chave=_chave_sem_texto(message),
+        )
+        if flood:
+            motivos.append(flood)
     if motivos:
         try:
             await message.delete()
