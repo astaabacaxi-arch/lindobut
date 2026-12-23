@@ -1892,8 +1892,10 @@ def _fig_apng(
             mosaico = Image.new("RGB", (320, 320))
             for i, amostra in enumerate(amostras[:16]):
                 mosaico.paste(amostra, ((i % 4) * 80, (i // 4) * 80))
+            # FASTOCTREE (nao MEDIANCUT): mede-se muito menor em video
+            # com ruido/alta frequencia — ex.: duro pal32 471 KiB vs 3,6 MB.
             paleta_global = mosaico.quantize(
-                colors=cores, method=Image.MEDIANCUT, dither=Image.NONE
+                colors=cores, method=Image.FASTOCTREE, dither=Image.NONE
             )
             convertidas += [
                 im.quantize(palette=paleta_global, dither=Image.NONE) for im in fonte
