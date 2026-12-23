@@ -8,8 +8,12 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import time
+from pathlib import Path
+
 import discord
 from discord import app_commands, ui
 from discord.components import MediaGalleryItem
@@ -17,7 +21,6 @@ from discord.components import MediaGalleryItem
 import config
 import db
 from antiflood import AntiFlood
-from nomes_figurinhas import BASE as FIGURINHA_BASE, eh_figurinha_legada, nome_figurinha
 
 db.init_db()
 
@@ -53,7 +56,6 @@ _ui_locks: dict[int, asyncio.Lock] = {}
 RESTAURADO = False
 PERSIST_STARTED = False
 MATCHMAKER_STARTED = False
-FIGURINHAS_STARTED = False
 
 
 def _get_ui_lock(user_id: int) -> asyncio.Lock:
@@ -1362,93 +1364,6 @@ def _git_push_db():
         pass
 
 
-async def _subir_figurinhas():
-    """Sobe as figurinhas da pasta ./figurinhas no servidor casa.
-
-    v3/v4: todas as figurinhas exibem o mesmo nome (FIGURINHA_BASE), mas
-    cada uma recebe um caractere invisível diferente (ver
-    nomes_figurinhas), pra não cair no erro de nome duplicado. O nome do
-    arquivo em disco é só a ordem (fig-01, fig-02, ...); o nome no Discord
-    vem do índice na lista ordenada — por isso novas figurinhas entram
-    sempre no fim (fig-10, fig-11...) e os índices antigos não mudam.
-
-    v4: a meta 'figurinhas_enviadas' guarda quais arquivos já subiram.
-    Na primeira subida (sem essa meta) apaga as legadas (asta-* e
-    variantes antigas) e sobe tudo; depois, sobe só os arquivos novos
-    (fig-10+ gerados pelo workflow gerar-figurinhas). Se nada subir (ex.:
-    sem permissão de Gerenciar Expressões), tenta de novo no próximo
-    restart. Resultado fica em 'figurinhas_resultado' pra conferir de
-    fora."""
-    try:
-        g = bot.get_guild(config.HOME_GUILD_ID)
-        pasta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "figurinhas")
-        if g is None or not os.path.isdir(pasta):
-            return
-        arquivos = sorted(f for f in os.listdir(pasta) if f.endswith(".png"))
-        try:
-            enviados = set(json.loads(db.meta_get("figurinhas_enviadas") or "[]"))
-        except Exception:
-            enviados = set()
-        if db.meta_get("figurinhas_enviadas") is None:
-            # Primeira subida v4: limpa as legadas e sobe tudo (igual v3).
-            try:
-                for s in await g.fetch_stickers():
-                    if eh_figurinha_legada(s.name):
-                        try:
-                            await s.delete()
-                            print(f"[figurinhas] v4 removida: {s.name!r}", flush=True)
-                        except Exception as e:
-                            print(f"[figurinhas] não removeu {s.name!r}: {e}", flush=True)
-            except Exception as e:
-                print(f"[figurinhas] erro listando stickers: {e}", flush=True)
-            enviados = set()
-        novos = [f for f in arquivos if f not in enviados]
-        if not novos:
-            return
-        try:
-            existentes = {s.name: s for s in await g.fetch_stickers()}
-        except Exception as e:
-            print(f"[figurinhas] erro listando stickers: {e}", flush=True)
-            existentes = {}
-        resultado = {}
-        for indice, f in enumerate(arquivos):
-            if f in enviados:
-                continue
-            caminho = os.path.join(pasta, f)
-            # Limite do Discord: PNG, 320x320, até 512 KiB.
-            if os.path.getsize(caminho) > 512 * 1024:
-                resultado[f] = "arquivo grande (>512 KiB)"
-                continue
-            nome = nome_figurinha(indice)
-            if nome in existentes:  # duplicado com o mesmo nome invisível
-                try:
-                    await existentes[nome].delete()
-                except Exception as e:
-                    print(f"[figurinhas] não removeu duplicado {nome!r}: {e}", flush=True)
-            try:
-                await g.create_sticker(
-                    name=nome,
-                    description=FIGURINHA_BASE,
-                    emoji="😄",
-                    file=discord.File(caminho),
-                )
-                enviados.add(f)
-                db.meta_set(
-                    "figurinhas_enviadas",
-                    json.dumps(sorted(enviados), ensure_ascii=False),
-                )
-                resultado[f] = f"ok #{indice} {nome!r}"
-            except Exception as e:
-                resultado[f] = f"erro {type(e).__name__}: {e}"[:160]
-        db.meta_set("figurinhas_resultado", json.dumps(resultado, ensure_ascii=False))
-        if any(v.startswith("ok") for v in resultado.values()):
-            db.meta_set("figurinhas_v3_ok", "1")
-        print(f"[figurinhas] {resultado}", flush=True)
-        asyncio.create_task(_persist_now())
-    except Exception as e:
-        print(f"[figurinhas] erro geral: {e}", flush=True)
-
-
 def _atualizar_censo():
     """Grava no banco o censo oficial: em quais servidores o bot está e
     quantos membros cada um tem. Vai junto com o push do banco pro repo,
@@ -1884,10 +1799,248 @@ async def _espelhar_mensagem(message: discord.Message, info: dict):
             print(f"[cross] plano B também falhou ({type(e2).__name__}): {e2}", flush=True)
 
 
+# ---------- .fig: figurinha quadrada 30fps, so Owner, so no servidor casa ----------
+# Nome exibido sempre o mesmo; a distincao fica num caractere invisivel
+# por algarismo base-5 (lacuna do algarismo + caractere = valor do digito).
+_FIG_BASE = "".join(("discord.gg/", "it", "inder"))
+_FIG_INVISO = ("\u200b", "\u200c", "\u200d", "\ufeff", "\u2060")
+_FIG_FPS = 30  # sempre 30fps (o Discord aceita ate 60; 30 ja e o padrao)
+_FIG_MAX_SEG = 5.0  # limite de duracao de APNG no Discord
+_FIG_LIMITE = 512 * 1024
+_FIG_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".m4v"}
+_FIG_IMAGEM_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
+def _fig_nome(indice: int) -> str:
+    """Nome exibivel igual (_FIG_BASE) e distinto por indice, com invisiveis."""
+    if not isinstance(indice, int) or indice < 0:
+        raise ValueError(f"indice invalido: {indice!r}")
+    lacunas: dict[int, list[str]] = {}
+    resto, posicao = indice, 0
+    while True:
+        lacunas[posicao] = [_FIG_INVISO[resto % 5]]
+        resto //= 5
+        posicao += 1
+        if not resto:
+            break
+    partes: list[str] = []
+    for i, ch in enumerate(_FIG_BASE):
+        partes.extend(lacunas.get(i, ()))
+        partes.append(ch)
+    partes.extend(lacunas.get(len(_FIG_BASE), ()))
+    return "".join(partes)
+
+
+def _fig_normalizar(nome: str) -> str:
+    return "".join(ch for ch in nome if ch not in _FIG_INVISO)
+
+
+def _fig_decodificar(nome: str) -> int | None:
+    """Indice de um nome invisivel de _FIG_BASE, ou None se nao for um."""
+    if _fig_normalizar(nome) != _FIG_BASE:
+        return None
+    digitos = [ch for ch in nome if ch in _FIG_INVISO]
+    if not digitos:
+        return None
+    return sum(_FIG_INVISO.index(ch) * (5 ** k) for k, ch in enumerate(digitos))
+
+
+def _fig_quadrado(im):
+    """Recorte central quadrado (nunca estica) e resize pra 320x320 RGB."""
+    from PIL import Image
+
+    im = im.convert("RGB")
+    lado = min(im.width, im.height)
+    x = (im.width - lado) // 2
+    y = (im.height - lado) // 2
+    return im.crop((x, y, x + lado, y + lado)).resize((320, 320), Image.LANCZOS)
+
+
+def _fig_salvar_apng(quadros: list[Path], destino: Path, *, fps: int, paleta: bool) -> Path:
+    from PIL import Image
+
+    imagens = []
+    convertidas = []
+    try:
+        for q in quadros:
+            with Image.open(q) as im:
+                imagens.append(_fig_quadrado(im))
+        if paleta:
+            convertidas = [im.convert("P", palette=Image.ADAPTIVE, colors=256) for im in imagens]
+            convertidas[0].save(
+                destino, "PNG", save_all=True, append_images=convertidas[1:],
+                duration=round(1000 / fps), loop=0,
+            )
+        else:
+            imagens[0].save(
+                destino, "PNG", save_all=True, append_images=imagens[1:],
+                duration=round(1000 / fps), loop=0,
+            )
+    finally:
+        for im in imagens + convertidas:
+            im.close()
+    return destino
+
+
+def _fig_quadros_gif(origem: Path, pasta: Path) -> list[Path]:
+    """GIF -> quadros PNG 320x320 na grade de 30fps (ate _FIG_MAX_SEG s)."""
+    from PIL import Image
+
+    pasta.mkdir(parents=True, exist_ok=True)
+    with Image.open(origem) as gif:
+        try:
+            total = gif.n_frames
+        except Exception:
+            total = 1
+        frames, inicios, t = [], [], 0.0
+        for i in range(total):
+            gif.seek(i)
+            frames.append(_fig_quadrado(gif.convert("RGB")))
+            inicios.append(t)
+            t += ((gif.info.get("duration") or 100) / 1000.0)
+    try:
+        if len(frames) < 2:  # GIF de um so quadro: vira imagem estatica
+            destino = pasta / "quadro-000.png"
+            frames[0].save(destino, "PNG")
+            return [destino]
+        quadros: list[Path] = []
+        for k in range(int(_FIG_MAX_SEG * _FIG_FPS)):
+            alvo = k / _FIG_FPS
+            escolhido = max((j for j, inicio in enumerate(inicios) if inicio <= alvo + 1e-9), default=0)
+            destino = pasta / f"quadro-{k:03d}.png"
+            frames[escolhido].save(destino, "PNG")
+            quadros.append(destino)
+        return quadros
+    finally:
+        for im in frames:
+            im.close()
+
+
+def _fig_quadros_video(origem: Path, pasta: Path) -> list[Path]:
+    """MP4 e afins -> quadros PNG na grade de 30fps via ffmpeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        import imageio_ffmpeg
+
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    pasta.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        [ffmpeg, "-y", "-i", str(origem), "-vf", f"fps={_FIG_FPS}",
+         "-t", str(_FIG_MAX_SEG), "-q:v", "2", str(pasta / "quadro-%03d.png")],
+        capture_output=True, text=True, timeout=180,
+    )
+    quadros = sorted(pasta.glob("quadro-*.png"))
+    if res.returncode != 0 or not quadros:
+        raise RuntimeError(f"ffmpeg falhou em {origem.name}: {res.stderr.strip()[-300:]}")
+    return quadros
+
+
+def _fig_processar(origem: Path, destino: Path) -> Path:
+    """GIF/MP4 -> APNG quadrada 320x320. Nunca vira foto se a fonte animar.
+
+    Tenta 30fps normal, 30fps com paleta e, por ultimo, 15fps com paleta
+    pra caber nos 512 KiB — sempre animada, so imagem estatica vira PNG."""
+    from PIL import Image
+
+    sufixo = origem.suffix.lower()
+    if sufixo in _FIG_IMAGEM_EXTS:
+        with Image.open(origem) as im:
+            _fig_quadrado(im).save(destino, "PNG", optimize=True)
+        return destino
+    if sufixo not in (".gif",) and sufixo not in _FIG_VIDEO_EXTS:
+        raise ValueError(f"formato nao suportado: {sufixo}")
+    with tempfile.TemporaryDirectory(prefix="fig-") as tmpdir:
+        if sufixo == ".gif":
+            quadros = _fig_quadros_gif(origem, Path(tmpdir))
+            if len(quadros) < 2:
+                with Image.open(quadros[0]) as im:
+                    _fig_quadrado(im).save(destino, "PNG", optimize=True)
+                return destino
+        else:
+            quadros = _fig_quadros_video(origem, Path(tmpdir))
+        for fps, paleta in ((_FIG_FPS, False), (_FIG_FPS, True), (15, True)):
+            _fig_salvar_apng(quadros, destino, fps=fps, paleta=paleta)
+            if destino.stat().st_size <= _FIG_LIMITE:
+                return destino
+            destino.unlink(missing_ok=True)
+    raise RuntimeError("APNG acima de 512 KiB mesmo com paleta e 15fps")
+
+
+def _fig_eh_owner(message) -> bool:
+    if message.author.id == message.guild.owner_id:
+        return True
+    return any((r.name or "").lower() == "owner" for r in getattr(message.author, "roles", []))
+
+
+async def _fig_comando(message):
+    if message.guild.id != config.HOME_GUILD_ID:
+        return  # defesa extra: on_message ja gateia, mas nunca fora da casa
+    if not _fig_eh_owner(message):
+        await message.reply(
+            "Só quem tem o cargo **Owner** usa `.fig` aqui.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return
+    anexos = list(message.attachments)
+    if message.reference and message.reference.message_id:
+        try:
+            respondida = await message.channel.fetch_message(message.reference.message_id)
+        except Exception:
+            respondida = None
+        if respondida is not None:
+            anexos += [a for a in respondida.attachments if a not in anexos]
+    if not anexos:
+        await message.reply(
+            "Anexa um GIF ou MP4 junto com o `.fig` (pode mandar varios de uma vez).",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return
+    status = await message.channel.send(
+        f"Processando {len(anexos)} arquivo(s) em figurinha quadrada 30fps...",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    try:
+        existentes = {s.name: s for s in await message.guild.fetch_stickers()}
+    except Exception as e:
+        print(f"[.fig] erro listando stickers: {e}", flush=True)
+        existentes = {}
+    usados = {idx for n in existentes if (idx := _fig_decodificar(n)) is not None}
+    resultados = []
+    with tempfile.TemporaryDirectory(prefix="fig-cmd-") as tmpdir:
+        tmp = Path(tmpdir)
+        for anexo in anexos:
+            try:
+                origem = tmp / f"origem{Path(anexo.filename).suffix.lower() or '.bin'}"
+                origem.write_bytes(await anexo.read())
+                destino = tmp / f"{Path(anexo.filename).stem or 'fig'}.apng"
+                await asyncio.to_thread(_fig_processar, origem, destino)
+                indice = next(i for i in range(100000) if i not in usados)
+                await message.guild.create_sticker(
+                    name=_fig_nome(indice),
+                    description=_FIG_BASE,
+                    emoji="😄",
+                    file=discord.File(str(destino)),
+                )
+                usados.add(indice)
+                resultados.append(f"✅ `{anexo.filename}` -> figurinha #{indice}")
+            except Exception as e:
+                resultados.append(f"❌ `{anexo.filename}`: {type(e).__name__}: {str(e)[:120]}")
+    try:
+        await status.edit(
+            content="\n".join([f"`.fig` pronto ({len(resultados)} arquivo(s)):"] + resultados)
+        )
+    except Exception:
+        await message.channel.send("\n".join(resultados), allowed_mentions=discord.AllowedMentions.none())
+
+
 @bot.event
 async def on_message(message: discord.Message):
     # bots são isentos
     if message.author.bot or message.guild is None:
+        return
+    # .fig: so no servidor casa e so com o cargo Owner (gate dentro do handler).
+    if message.guild.id == config.HOME_GUILD_ID and (message.content or "").startswith(".fig"):
+        await _fig_comando(message)
         return
     # No servidor "casa" o filtro vale no servidor inteiro.
     # Em qualquer outro servidor, só atua nos canais privados de match,
@@ -2091,10 +2244,6 @@ async def on_ready():
     if not PERSIST_STARTED:
         PERSIST_STARTED = True
         asyncio.create_task(_persist_db_task())
-    global FIGURINHAS_STARTED
-    if not FIGURINHAS_STARTED:
-        FIGURINHAS_STARTED = True
-        asyncio.create_task(_subir_figurinhas())
     global MATCHMAKER_STARTED
     if not MATCHMAKER_STARTED:
         MATCHMAKER_STARTED = True
