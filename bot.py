@@ -1364,25 +1364,10 @@ def _git_push_db():
         pass
 
 
-def _link_do_servidor(guild) -> str | None:
-    """Link pro servidor via canal padrão (system channel ou 1º canal de texto).
-
-    O link direto pro servidor sozinho não abre nada no Discord; com um
-    canal junto, quem é membro cai direto no servidor.
-    """
-    canal = getattr(guild, "system_channel", None)
-    if canal is None:
-        canais = getattr(guild, "text_channels", None) or []
-        canal = canais[0] if canais else None
-    if canal is None:
-        return None
-    return f"https://discord.com/channels/{guild.id}/{canal.id}"
-
-
 def _atualizar_censo():
-    """Grava no banco o censo oficial: em quais servidores o bot está,
-    quantos membros cada um tem e o link de um canal de cada um. Vai junto
-    com o push do banco pro repo, então dá pra consultar de fora sem token."""
+    """Grava no banco o censo oficial: em quais servidores o bot está e
+    quantos membros cada um tem. Vai junto com o push do banco pro repo,
+    então dá pra consultar de fora sem token nenhum."""
     try:
         dados = {
             "quando": time.time(),
@@ -1391,7 +1376,6 @@ def _atualizar_censo():
                     "id": str(g.id),
                     "nome": g.name,
                     "membros": getattr(g, "member_count", None),
-                    "link": _link_do_servidor(g),
                 }
                 for g in bot.guilds
             ],
