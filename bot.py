@@ -1944,27 +1944,46 @@ def _fig_apng_delta(imagens: list, destino: Path, *, fps: int) -> Path:
 def _fig_tentar_apng(imagens: list, destino: Path, *, fps: int = _FIG_FPS) -> Path:
     """APNG delta RGB ate caber nos 512 KiB — nunca muda a cor.
 
-    Tenta a janela cheia e depois encurta em segundos (3, 2, 1,5, 1,
-    0,75, 0,5, 0,33) mantendo o fps da fonte e o 320x320. No desespero,
-    corta nos primeiros N quadros (20, 12, 8, 4, 2). Sem paleta, sem
-    blur, sem downscale: a duracao pode cair, a cor e a resolucao nao."""
-    for segundos in (None, 3, 2, 1.5, 1, 0.75, 0.5, 0.33):
-        sub = imagens[: int(segundos * fps)] if segundos else imagens
+    Primeiro o fps da fonte na janela cheia. Se estourar, reduz o fps
+    (metade, um terco, um quarto — ate 10fps, igual as figurinhas
+    originais) mantendo cor, resolucao e duracao, em vez de cortar a
+    janela para fracoes de segundo. So no desespero encurta a janela.
+    Sem paleta, sem blur, sem downscale."""
+    tentativas = (
+        (1, None), (1, 3), (1, 2),
+        (2, None), (2, 3), (2, 2),
+        (3, None), (3, 3), (3, 2),
+        (4, 3), (4, 2), (4, 1),
+    )
+    custo = 0.0  # bytes por quadro da tentativa anterior que estourou
+    for step, segundos in tentativas:
+        fps_eff = fps / step
+        if fps_eff < 10:  # as originais nunca descem de 10fps
+            continue
+        sub = imagens[::step]
+        if segundos:
+            sub = sub[: int(segundos * fps_eff)]
         if len(sub) < 2:
             continue
-        _fig_apng_delta(sub, destino, fps=fps)
+        if custo and len(sub) * custo > _FIG_LIMITE * 1.2:
+            continue  # previsivelmente estoura: pula a tentativa
+        _fig_apng_delta(sub, destino, fps=fps_eff)
         if destino.stat().st_size <= _FIG_LIMITE:
             return destino
+        custo = max(custo, destino.stat().st_size / len(sub))
         destino.unlink(missing_ok=True)
-    for n in (20, 12, 8, 4, 2):
-        if n >= len(imagens):
+    # Ultimo recurso: primeiros quadros do menor fps permitido.
+    step_final = max(1, fps // 10)
+    for n in (12, 8, 4, 2):
+        sub = imagens[::step_final][:n]
+        if len(sub) < 2:
             continue
-        _fig_apng_delta(imagens[:n], destino, fps=fps)
+        _fig_apng_delta(sub, destino, fps=fps / step_final)
         if destino.stat().st_size <= _FIG_LIMITE:
             return destino
         destino.unlink(missing_ok=True)
     raise RuntimeError(
-        f"APNG acima de 512 KiB mesmo a {fps}fps com 2 quadros em RGB delta"
+        f"APNG acima de 512 KiB mesmo com 2 quadros em RGB delta"
     )
 
 
@@ -2054,31 +2073,16 @@ def _fig_processar(origem: Path, destino: Path) -> Path:
             for im in imagens:
                 im.close()
     with tempfile.TemporaryDirectory(prefix="fig-") as tmpdir:
-
-        def _montar(fps_forcado: int | None = None) -> tuple[list, int]:
-            quadros, fps = _fig_quadros_video(origem, Path(tmpdir), fps_forcado)
-            montadas = []
+        quadros, fps = _fig_quadros_video(origem, Path(tmpdir))
+        imagens = []
+        try:
             for q in quadros:
                 with Image.open(q) as im:
-                    montadas.append(_fig_quadrado(im))
-            return montadas, fps
-
-        imagens, fps = _montar()
-        try:
+                    imagens.append(_fig_quadrado(im))
             return _fig_tentar_apng(imagens, destino, fps=fps)
-        except RuntimeError:
-            if fps <= 30:
-                raise
-            # fps alto (60) nao coube nem com 2 quadros: tenta 30fps,
-            # ainda com a janela cheia — melhor que falhar.
+        finally:
             for im in imagens:
                 im.close()
-            imagens, _ = _montar(fps_forcado=_FIG_FPS)
-            try:
-                return _fig_tentar_apng(imagens, destino, fps=_FIG_FPS)
-            finally:
-                for im in imagens:
-                    im.close()
 
 
 def _fig_cargo_normalizado(nome: str) -> str:
