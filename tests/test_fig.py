@@ -129,9 +129,9 @@ class QuadradoEAnimadoTests(unittest.TestCase):
             quadros = namespace["_fig_quadros_gif"](self._gif_teste(tmp))[:30]
             from PIL import Image
 
-            for paleta in (False, True):
+            for paleta, cores in ((False, 256), (True, 64)):
                 destino = tmp / f"fig-{paleta}.png"
-                namespace["_fig_apng"](quadros, destino, fps=30, paleta=paleta)
+                namespace["_fig_apng"](quadros, destino, fps=30, paleta=paleta, cores=cores)
                 with Image.open(destino) as im:
                     self.assertEqual(im.size, (320, 320))
                     # animada (o Pillow pode fundir quadros repetidos do GIF
@@ -169,6 +169,21 @@ class QuadradoEAnimadoTests(unittest.TestCase):
                 self.assertEqual(im.size, (320, 320))
                 self.assertGreaterEqual(getattr(im, "n_frames", 1), 2)
             self.assertLess(destino_mp4.stat().st_size, namespace["_FIG_LIMITE"])
+
+    def test_tentar_apng_sempre_30fps_e_cabe(self):
+        # Escada de compressao nunca cai de fps: mesmo com paleta apertada,
+        # o resultado e animado e cabe nos 512 KiB.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            quadros = namespace["_fig_quadros_gif"](self._gif_teste(tmp))
+            destino = tmp / "tentar.png"
+            namespace["_fig_tentar_apng"](quadros, destino)
+            from PIL import Image
+
+            with Image.open(destino) as im:
+                self.assertEqual(im.size, (320, 320))
+                self.assertGreaterEqual(getattr(im, "n_frames", 1), 2)
+            self.assertLessEqual(destino.stat().st_size, namespace["_FIG_LIMITE"])
 
     def test_video_extrai_30fps_ja_em_320(self):
         try:
