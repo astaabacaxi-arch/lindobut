@@ -1363,49 +1363,68 @@ def _git_push_db():
 
 
 async def _subir_figurinhas():
-    """Sobe as figurinhas da pasta ./figurinhas no servidor casa — UMA vez.
+    """Sobe as figurinhas da pasta ./figurinhas no servidor casa.
 
-    v3: todas as figurinhas exibem o mesmo nome (FIGURINHA_BASE), mas cada
-    uma recebe um caractere invisível diferente (ver nomes_figurinhas), pra
-    não cair no erro de nome duplicado. O nome do arquivo em disco é só a
-    ordem (fig-01, fig-02, ...); o nome no Discord vem do índice.
+    v3/v4: todas as figurinhas exibem o mesmo nome (FIGURINHA_BASE), mas
+    cada uma recebe um caractere invisível diferente (ver
+    nomes_figurinhas), pra não cair no erro de nome duplicado. O nome do
+    arquivo em disco é só a ordem (fig-01, fig-02, ...); o nome no Discord
+    vem do índice na lista ordenada — por isso novas figurinhas entram
+    sempre no fim (fig-10, fig-11...) e os índices antigos não mudam.
 
-    Resultado fica gravado no banco (meta 'figurinhas_resultado') pra dar pra
-    conferir de fora. Se nada subir (ex.: sem permissão de Gerenciar
-    Expressões), tenta de novo no próximo restart até conseguir. O flag
-    mudou de figurinhas_v2_ok para figurinhas_v3_ok pra subir de novo
-    depois do rename."""
+    v4: a meta 'figurinhas_enviadas' guarda quais arquivos já subiram.
+    Na primeira subida (sem essa meta) apaga as legadas (asta-* e
+    variantes antigas) e sobe tudo; depois, sobe só os arquivos novos
+    (fig-10+ gerados pelo workflow gerar-figurinhas). Se nada subir (ex.:
+    sem permissão de Gerenciar Expressões), tenta de novo no próximo
+    restart. Resultado fica em 'figurinhas_resultado' pra conferir de
+    fora."""
     try:
-        if db.meta_get("figurinhas_v3_ok"):
-            return
         g = bot.get_guild(config.HOME_GUILD_ID)
         pasta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "figurinhas")
         if g is None or not os.path.isdir(pasta):
             return
-        # v3: remove as versões antigas (asta-*, com/sem borda, e as v2 já
-        # com o nome novo) pra subir as quadradas 320x320 atuais.
+        arquivos = sorted(f for f in os.listdir(pasta) if f.endswith(".png"))
         try:
-            for s in await g.fetch_stickers():
-                if eh_figurinha_legada(s.name):
-                    try:
-                        await s.delete()
-                        print(f"[figurinhas] v3 removida: {s.name!r}", flush=True)
-                    except Exception as e:
-                        print(f"[figurinhas] não removeu {s.name!r}: {e}", flush=True)
+            enviados = set(json.loads(db.meta_get("figurinhas_enviadas") or "[]"))
+        except Exception:
+            enviados = set()
+        if db.meta_get("figurinhas_enviadas") is None:
+            # Primeira subida v4: limpa as legadas e sobe tudo (igual v3).
+            try:
+                for s in await g.fetch_stickers():
+                    if eh_figurinha_legada(s.name):
+                        try:
+                            await s.delete()
+                            print(f"[figurinhas] v4 removida: {s.name!r}", flush=True)
+                        except Exception as e:
+                            print(f"[figurinhas] não removeu {s.name!r}: {e}", flush=True)
+            except Exception as e:
+                print(f"[figurinhas] erro listando stickers: {e}", flush=True)
+            enviados = set()
+        novos = [f for f in arquivos if f not in enviados]
+        if not novos:
+            return
+        try:
+            existentes = {s.name: s for s in await g.fetch_stickers()}
         except Exception as e:
             print(f"[figurinhas] erro listando stickers: {e}", flush=True)
+            existentes = {}
         resultado = {}
-        indice = 0
-        for f in sorted(os.listdir(pasta)):
-            if not f.endswith(".png"):
+        for indice, f in enumerate(arquivos):
+            if f in enviados:
                 continue
             caminho = os.path.join(pasta, f)
-            # Limite do Discord: PNG, 320x320, até 512 KiB (citações abaixo).
+            # Limite do Discord: PNG, 320x320, até 512 KiB.
             if os.path.getsize(caminho) > 512 * 1024:
                 resultado[f] = "arquivo grande (>512 KiB)"
-                indice += 1
                 continue
             nome = nome_figurinha(indice)
+            if nome in existentes:  # duplicado com o mesmo nome invisível
+                try:
+                    await existentes[nome].delete()
+                except Exception as e:
+                    print(f"[figurinhas] não removeu duplicado {nome!r}: {e}", flush=True)
             try:
                 await g.create_sticker(
                     name=nome,
@@ -1413,10 +1432,14 @@ async def _subir_figurinhas():
                     emoji="😄",
                     file=discord.File(caminho),
                 )
+                enviados.add(f)
+                db.meta_set(
+                    "figurinhas_enviadas",
+                    json.dumps(sorted(enviados), ensure_ascii=False),
+                )
                 resultado[f] = f"ok #{indice} {nome!r}"
             except Exception as e:
                 resultado[f] = f"erro {type(e).__name__}: {e}"[:160]
-            indice += 1
         db.meta_set("figurinhas_resultado", json.dumps(resultado, ensure_ascii=False))
         if any(v.startswith("ok") for v in resultado.values()):
             db.meta_set("figurinhas_v3_ok", "1")
