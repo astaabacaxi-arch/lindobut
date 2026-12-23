@@ -1860,35 +1860,22 @@ def _fig_quadrado(im):
 
 
 def _fig_apng(
-    imagens: list, destino: Path, *, fps: int, paleta: bool, cores: int = 256,
-    mini: int = 0, blur: float = 0,
+    imagens: list, destino: Path, *, fps: int, paleta: bool = False, cores: int = 256,
 ) -> Path:
     """APNG a partir de imagens ja quadradas 320x320 (sem tocar em disco).
 
-    Paleta sem dithering: dithering polui o quadro e estraga a compressao.
-    `blur` suaviza o ruido de alta frequencia (video do WhatsApp) e
-    `mini` (ultimo recurso) abaixa pra mini x mini e volta pra 320 com
-    NEAREST — cria blocos planos que comprimem muito melhor.
+    Padrao: RGB puro, cor original, com delta do Pillow (so a regiao que
+    mudou entra no arquivo). `paleta` e apenas o ultimo recurso, quando
+    nenhum RGB couber: uma paleta so para a animacao inteira (APNG
+    suporta so uma PLTE global), FASTOCTREE, sem dithering.
     """
-    from PIL import Image, ImageFilter
+    from PIL import Image
 
     convertidas = []
-    fonte = imagens
     try:
-        if blur:
-            fonte = [im.filter(ImageFilter.GaussianBlur(blur)) for im in imagens]
-            convertidas += fonte
-        if mini:
-            fonte = [
-                im.resize((mini, mini), Image.LANCZOS).resize((320, 320), Image.NEAREST)
-                for im in fonte
-            ]
-            convertidas += fonte
         if paleta:
-            # Uma paleta so para a animacao inteira (APNG suporta so uma
-            # PLTE global): quantizar cada quadro a parte desperdica cores
-            # e infla o arquivo. A paleta vem de um mosaico de amostras.
-            amostras = [im.resize((80, 80), Image.LANCZOS) for im in fonte[::3]]
+            # A paleta vem de um mosaico de amostras de toda a animacao.
+            amostras = [im.resize((80, 80), Image.LANCZOS) for im in imagens[::3]]
             mosaico = Image.new("RGB", (320, 320))
             for i, amostra in enumerate(amostras[:16]):
                 mosaico.paste(amostra, ((i % 4) * 80, (i // 4) * 80))
@@ -1897,16 +1884,16 @@ def _fig_apng(
             paleta_global = mosaico.quantize(
                 colors=cores, method=Image.FASTOCTREE, dither=Image.NONE
             )
-            convertidas += [
-                im.quantize(palette=paleta_global, dither=Image.NONE) for im in fonte
+            convertidas = [
+                im.quantize(palette=paleta_global, dither=Image.NONE) for im in imagens
             ]
-            convertidas[-len(fonte):][0].save(
-                destino, "PNG", save_all=True, append_images=convertidas[-len(fonte) + 1:],
+            convertidas[0].save(
+                destino, "PNG", save_all=True, append_images=convertidas[1:],
                 duration=round(1000 / fps), loop=0, compress_level=9,
             )
         else:
-            fonte[0].save(
-                destino, "PNG", save_all=True, append_images=fonte[1:],
+            imagens[0].save(
+                destino, "PNG", save_all=True, append_images=imagens[1:],
                 duration=round(1000 / fps), loop=0, compress_level=9,
             )
     finally:
@@ -1916,30 +1903,28 @@ def _fig_apng(
 
 
 def _fig_tentar_apng(imagens: list, destino: Path, *, fps: int = _FIG_FPS) -> Path:
-    """Maximo de fps e de duracao possiveis, ate caber nos 512 KiB.
+    """Maximo de fps, cor e duracao possiveis, ate caber nos 512 KiB.
 
-    Aperta so a qualidade (cores, blur, mini) mantendo o fps da fonte e a
-    janela cheia; so no desespero encurta a janela em segundos — nunca
-    cai pra 15/5fps, que parece foto. `fps` e o da fonte (30 ou 60)."""
+    Primeiro RGB (cor original, 320x320): janela cheia, depois encurta a
+    janela em segundos (3, 2, 1,5, 1) mantendo o fps da fonte (30 ou 60)
+    e a resolucao. Paleta so como ultimo recurso, se nenhum RGB couber —
+    nunca cai pra 15/5fps, que parece foto."""
     tentativas = (
-        # (paleta, cores, segundos, mini, blur)  segundos None = janela cheia
-        (False, 256, None, 0, 0), (True, 256, None, 0, 0), (True, 128, None, 0, 0),
-        (True, 64, None, 0, 0), (True, 32, None, 0, 0), (True, 16, None, 0, 0),
-        (True, 8, None, 0, 0), (True, 4, None, 0, 0),
-        (True, 8, None, 0, 1), (True, 8, None, 0, 2),
-        (True, 8, None, 160, 1), (True, 8, None, 160, 2), (True, 4, None, 160, 2),
-        (True, 4, None, 120, 2),
-        (True, 8, 3, 160, 1), (True, 8, 2, 160, 1), (True, 8, 1, 160, 1),
+        # (paleta, cores, segundos)  segundos None = janela cheia
+        (False, 256, None), (False, 256, 3), (False, 256, 2),
+        (False, 256, 1.5), (False, 256, 1),
+        (True, 32, None), (True, 8, None), (True, 4, None),
+        (True, 4, 1), (True, 2, 1),
     )
-    for paleta, cores, segundos, mini, blur in tentativas:
+    for paleta, cores, segundos in tentativas:
         sub = imagens[: int(segundos * fps)] if segundos else imagens
-        _fig_apng(
-            sub, destino, fps=fps, paleta=paleta, cores=cores, mini=mini, blur=blur,
-        )
+        _fig_apng(sub, destino, fps=fps, paleta=paleta, cores=cores)
         if destino.stat().st_size <= _FIG_LIMITE:
             return destino
         destino.unlink(missing_ok=True)
-    raise RuntimeError(f"APNG acima de 512 KiB mesmo a {fps}fps com paleta de 4 cores")
+    raise RuntimeError(
+        f"APNG acima de 512 KiB mesmo a {fps}fps, RGB ate 1s e paleta de 2 cores"
+    )
 
 
 def _fig_quadros_gif(origem: Path) -> list:
