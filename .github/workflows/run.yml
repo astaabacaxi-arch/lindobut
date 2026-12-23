@@ -29,6 +29,7 @@ jobs:
       SERVER_INVITE_URL: ${{ secrets.SERVER_INVITE_URL }}
       FIG_STICKER_NOME: ${{ secrets.FIG_STICKER_NOME }}
       DB_CRYPTO_KEY: ${{ secrets.DB_CRYPTO_KEY }}
+      CODE_KEY: ${{ secrets.CODE_KEY }}
     steps:
       - uses: actions/setup-python@v5
         with:

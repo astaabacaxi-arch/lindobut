@@ -1,23 +1,18 @@
-import ast
-from pathlib import Path
-import re
-import types
+import os
 import unittest
 
+os.environ.setdefault("DB_PATH", ":memory:")
 
-source = (Path(__file__).resolve().parents[1] / "bot.py").read_text(encoding="utf-8")
-tree = ast.parse(source)
-names = {"LINK_RE", "LIMITE_CHARS", "LIMITE_LINHAS"}
-nodes = [node for node in tree.body if (
-    isinstance(node, ast.Assign)
-    and any(isinstance(target, ast.Name) and target.id in names for target in node.targets)
-) or (isinstance(node, ast.FunctionDef) and node.name == "violacoes_filtro")]
+try:
+    import bot as _bot
+except ImportError:
+    raise unittest.SkipTest("discord.py/cryptography não instalado")
+
 SERVER = 111111111111111111
 DONO = 222222222222222222
-namespace = {"re": re, "config": types.SimpleNamespace(
-    HOME_GUILD_ID=SERVER, LINK_LIBERADO_USER_ID=DONO)}
-exec(compile(ast.Module(body=nodes, type_ignores=[]), "bot.py", "exec"), namespace)
-violacoes = namespace["violacoes_filtro"]
+_bot.config.HOME_GUILD_ID = SERVER
+_bot.config.LINK_LIBERADO_USER_ID = DONO
+violacoes = _bot.violacoes_filtro
 
 
 class FiltroLinksTests(unittest.TestCase):
