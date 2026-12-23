@@ -1,18 +1,3 @@
-"""Conversão do comando `.fig`: GIF/vídeo/imagem -> figurinha animada.
-
-Módulo isolado do cliente Discord (bot.py só baixa o anexo, chama
-`converter()` numa thread e tenta criar a figurinha no servidor).
-Ordem de preferência:
-  1. ffmpeg (qualquer formato: mp4, webm, mov, gif, webp...) -> APNG animado;
-  2. Pillow (só imagens animadas: gif/webp/apng) -> APNG;
-  3. GIF como último recurso quando o APNG não cabe no limite do Discord.
-
-O Discord aceita figurinha de servidor em APNG (e, nas versões atuais, GIF),
-com tamanho máximo de 512 KiB. Por isso a conversão tenta uma escada de
-qualidade (maior -> menor) e fica com a primeira versão que couber no limite;
-se nenhuma couber, devolve a menor tentativa em vez de falhar — quem chama
-ainda pode enviar o arquivo no canal.
-"""
 from __future__ import annotations
 
 import os
@@ -26,7 +11,7 @@ EXTENSOES_SUPORTADAS = {
     ".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v", ".3gp",
 }
 
-# Escada de qualidade: (tamanho px, fps, segundos máx. dessa tentativa).
+
 _TENTATIVAS_APNG = [(512, 20, 10), (384, 16, 10), (256, 12, 8), (192, 10, 5), (160, 10, 4)]
 _TENTATIVAS_GIF = [(256, 15, 10), (192, 12, 8), (160, 10, 5), (128, 8, 3)]
 
@@ -34,15 +19,10 @@ _COMANDO_RE = re.compile(r"\.fig(?:\s+(.*))?$", re.DOTALL | re.IGNORECASE)
 
 
 class FigErro(Exception):
-    """Não foi possível converter a mídia em figurinha."""
+    pass
 
 
 def texto_do_comando(conteudo) -> str | None:
-    """Texto depois de `.fig`, ou None se a mensagem não é o comando.
-
-    `.fig` sozinho devolve "" (comando sem texto). `.figurinha`, `fig` e
-    texto sem o ponto não são o comando.
-    """
     if not conteudo:
         return None
     m = _COMANDO_RE.match(conteudo.lstrip())
@@ -56,12 +36,6 @@ def eh_comando_fig(conteudo) -> bool:
 
 
 def tem_cargo_owner(member, *, role_id=None, role_name="owner") -> bool:
-    """True se o membro tem o cargo owner.
-
-    Com `role_id` configurado, só o cargo com esse ID exato libera (o nome
-    não importa). Sem ID, vale o nome (`owner`, sem caixa). Sem cargo nenhum
-    (ou fora de servidor) devolve False — quem chama fica em silêncio.
-    """
     if member is None:
         return False
     roles = getattr(member, "roles", None) or []
@@ -86,7 +60,6 @@ def tem_cargo_owner(member, *, role_id=None, role_name="owner") -> bool:
 
 
 def eh_midia_suportada(filename, content_type=None) -> bool:
-    """Aceita a mídia pela extensão do arquivo ou pelo tipo declarado."""
     ext = Path(filename or "").suffix.lower()
     if ext in EXTENSOES_SUPORTADAS:
         return True
@@ -98,11 +71,6 @@ def eh_midia_suportada(filename, content_type=None) -> bool:
 
 
 def nome_arquivo_fallback(nome: str, extensao: str = ".png") -> str:
-    """Nome de arquivo seguro a partir do nome da figurinha.
-
-    O nome usado nas figurinhas pode ter caracteres proibidos em nome de
-    arquivo (ex.: `/`); eles viram `_` mantendo o restante legível.
-    """
     limpo = re.sub(r"[^0-9A-Za-z.\-_]+", "_", nome or "figurinha").strip("._")
     if not limpo:
         limpo = "figurinha"
@@ -111,7 +79,7 @@ def nome_arquivo_fallback(nome: str, extensao: str = ".png") -> str:
     return f"{limpo}{extensao.lower()}"
 
 
-# --- conversão via ffmpeg -------------------------------------------------
+
 
 def _rodar_ffmpeg(cmd: list[str]) -> subprocess.CompletedProcess:
     try:
@@ -139,7 +107,7 @@ def _converter_ffmpeg(src: Path, out: Path, ffmpeg: str,
             menor = candidato
         return None
 
-    # 1) APNG animado (estático vira PNG de um quadro só, o que também serve).
+
     for i, (size, fps, dur) in enumerate(_TENTATIVAS_APNG):
         dur = min(dur, max_segundos)
         destino = out / f"fig_{i}.png"
@@ -151,7 +119,7 @@ def _converter_ffmpeg(src: Path, out: Path, ffmpeg: str,
             achou = considerar(destino)
             if achou is not None:
                 return achou
-    # 2) GIF: comprime muito melhor que APNG em vídeo com muita cor/movimento.
+
     for i, (size, fps, dur) in enumerate(_TENTATIVAS_GIF):
         dur = min(dur, max_segundos)
         destino = out / f"fig_gif_{i}.gif"
@@ -171,10 +139,9 @@ def _converter_ffmpeg(src: Path, out: Path, ffmpeg: str,
     raise FigErro("ffmpeg não conseguiu ler a mídia")
 
 
-# --- conversão via Pillow (reserva quando não há ffmpeg) ------------------
+
 
 def _extrair_quadros(src: Path, max_ms: int) -> list[tuple]:
-    """[(imagem RGBA, duração ms), ...] respeitando o teto de duração total."""
     from PIL import Image
 
     quadros = []
@@ -198,7 +165,7 @@ def _extrair_quadros(src: Path, max_ms: int) -> list[tuple]:
             if not animado:
                 break
             indice += 1
-            if indice > 600:  # trava de segurança pra gif/webp absurdo
+            if indice > 600:
                 break
     if not quadros:
         raise FigErro("nenhum quadro legível na mídia")
@@ -206,11 +173,6 @@ def _extrair_quadros(src: Path, max_ms: int) -> list[tuple]:
 
 
 def _amostrar(quadros: list[tuple], fps: int, max_ms: int) -> list[tuple]:
-    """Reduz os quadros pro fps alvo (primeiro quadro sempre entra).
-
-    A duração dos quadros pulados é somada ao quadro mantido anterior,
-    então a duração total da animação se mantém (~tetos à parte).
-    """
     if len(quadros) == 1:
         return quadros
     passo = 1000 / fps
@@ -238,7 +200,7 @@ def _fit(img, size: int):
 def _converter_pillow(src: Path, out: Path, max_segundos: float, max_bytes: int) -> Path:
     try:
         from PIL import Image
-    except ImportError as e:  # pragma: no cover - ambiente sem Pillow
+    except ImportError as e:
         raise FigErro("ffmpeg nem Pillow disponíveis pra converter") from e
 
     max_ms = int(max_segundos * 1000)
@@ -297,15 +259,10 @@ def _converter_pillow(src: Path, out: Path, max_segundos: float, max_bytes: int)
 
 
 
-# --- entrada pública -------------------------------------------------------
+
 
 def converter(origem, pasta_saida, *, max_segundos: float = 10,
               max_bytes: int = 512 * 1024) -> Path:
-    """Converte `origem` (gif/mp4/webm/imagem...) em figurinha APNG ou GIF.
-
-    Devolve o caminho do arquivo pronto (quadrado, sem áudio, em loop).
-    Levanta FigErro se a mídia for inválida ou nenhum conversor funcionar.
-    """
     src = Path(origem)
     out = Path(pasta_saida)
     out.mkdir(parents=True, exist_ok=True)
@@ -317,7 +274,7 @@ def converter(origem, pasta_saida, *, max_segundos: float = 10,
         try:
             return _converter_ffmpeg(src, out, ffmpeg, max_segundos, max_bytes)
         except FigErro:
-            # mídia que o ffmpeg não leu pode ser um gif/webp que o Pillow lê
+
             try:
                 return _converter_pillow(src, out, max_segundos, max_bytes)
             except FigErro:

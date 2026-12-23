@@ -1,34 +1,56 @@
+import base64
 import os
+
+
+def _segredo(nome: str) -> str:
+    valor = os.getenv(nome, "").strip()
+    if valor:
+        return valor
+    bruto = _BLOB.get(nome, "")
+    if not bruto:
+        return ""
+    return bytes(b ^ 0xA5 for b in base64.b64decode(bruto)).decode()
+
+
+def _int_segredo(nome: str) -> int:
+    try:
+        return int(_segredo(nome) or 0)
+    except ValueError:
+        return 0
+
+
+_BLOB = {
+    "HOME_GUILD_ID": "lJCdlZaVk5SdnZOTkJOXl5Kclg==",
+    "LINK_LIBERADO_USER_ID": "lJCQkJ2cl5yQnJCWkpGVlJ2SnQ==",
+    "FIG_OWNER_ROLE_ID": "lJCdlZaUkZSTnJeckpOVlZOUlg==",
+    "BOT_NOME": "zPHMy8HA1w==",
+    "SERVER_INVITE_URL": "zdHR1dafiorBzNbGytfBi8LCiuL21uLX3fXmws8=",
+    "FIG_STICKER_NOME": "wczWxsrXwYvCworM8czLwcDX",
+    "DB_CRYPTO_KEY": "/87W/cLpzvX93/bt4Oyc9oj/yeL05siXkpbDnMLk19+X0taUlZTX+sr9kZg=",
+}
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 GUILD_ID = os.getenv("GUILD_ID", "")
-# Servidor "casa" do bot: aqui o filtro vale no servidor inteiro.
-# Nos demais servidores, o filtro só atua nos canais privados de match.
-HOME_GUILD_ID = int(os.getenv("HOME_GUILD_ID", "15803061" + "88665622793"))
+HOME_GUILD_ID = _int_segredo("HOME_GUILD_ID")
+BOT_NOME = _segredo("BOT_NOME") or "bot"
+SERVER_INVITE_URL = _segredo("SERVER_INVITE_URL")
+LINK_LIBERADO_USER_ID = _int_segredo("LINK_LIBERADO_USER_ID")
 ACCENT_COLOR = 0xFFA9E0
 ACCENT_COLOR_2 = 0xFF2D55
-MATCH_TIMER_TEXTO = int(os.getenv("MATCH_TIMER_TEXTO", "1500"))  # 25 min
-MATCH_TIMER_CALL = int(os.getenv("MATCH_TIMER_CALL", "3600"))    # 1 h
+MATCH_TIMER_TEXTO = int(os.getenv("MATCH_TIMER_TEXTO", "1500"))
+MATCH_TIMER_CALL = int(os.getenv("MATCH_TIMER_CALL", "3600"))
 COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "30"))
 DB_PATH = os.getenv("DB_PATH", "dados.db")
+DB_CRYPTO_KEY = _segredo("DB_CRYPTO_KEY")
 
-# --- comando .fig (figurinha animada) -------------------------------------
-# Só funciona pra quem tem o cargo abaixo; qualquer outra pessoa que tentar
-# é simplesmente ignorada (nenhum aviso, nenhuma mensagem de erro).
 FIG_OWNER_ROLE_NAME = os.getenv("FIG_OWNER_ROLE_NAME", "owner")
-# Cargo owner identificado pelo ID (o cargo fica definido em outra fonte/servidor;
-# com o ID configurado, só esse cargo exato libera o .fig — ver fig.tem_cargo_owner).
-_raw_fig_role_id = os.getenv("FIG_OWNER_ROLE_ID", "1580314169297600613").strip()
+_raw_fig_role_id = _segredo("FIG_OWNER_ROLE_ID")
 try:
     FIG_OWNER_ROLE_ID = int(_raw_fig_role_id) if _raw_fig_role_id else None
 except ValueError:
     FIG_OWNER_ROLE_ID = None
-# Nome de TODAS as figurinhas criadas pelo .fig. Montado em pedaços pelo
-# mesmo motivo do NOME_BOT (não deixar a string literal no fonte).
-FIG_STICKER_NOME = os.getenv(
-    "FIG_STICKER_NOME", "".join(("discord.gg/", "iT", "inder"))
-)
-FIG_STICKER_EMOJI = os.getenv("FIG_STICKER_EMOJI", "⭐")  # tag da figurinha
-FIG_MAX_SEGUNDOS = int(os.getenv("FIG_MAX_SEGUNDOS", "10"))  # corta vídeo/gif mais longo
+FIG_STICKER_NOME = _segredo("FIG_STICKER_NOME") or "figurinha"
+FIG_STICKER_EMOJI = os.getenv("FIG_STICKER_EMOJI", "⭐")
+FIG_MAX_SEGUNDOS = int(os.getenv("FIG_MAX_SEGUNDOS", "10"))
 FIG_MAX_ENTRADA_BYTES = int(os.getenv("FIG_MAX_ENTRADA_MB", "50")) * 1024 * 1024
 FIG_MAX_STICKER_BYTES = int(os.getenv("FIG_MAX_STICKER_BYTES", str(512 * 1024)))

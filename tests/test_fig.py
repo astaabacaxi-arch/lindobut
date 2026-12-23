@@ -1,4 +1,3 @@
-"""Testa o comando .fig isolado (fig.py), sem cliente Discord nem banco."""
 import shutil
 import subprocess
 import tempfile
@@ -9,7 +8,7 @@ import fig
 
 try:
     from PIL import Image
-except ImportError:  # pragma: no cover
+except ImportError:
     Image = None
 
 
@@ -52,12 +51,12 @@ class CargoOwnerTests(unittest.TestCase):
         self.assertFalse(fig.tem_cargo_owner(membro, role_id=999))
 
     def test_com_id_configurado_so_o_id_exato_libera(self):
-        dono = Membro(Cargo("nome qualquer", id=1580314169297600613))
-        self.assertTrue(fig.tem_cargo_owner(dono, role_id=1580314169297600613))
-        # outro cargo chamado "owner" (ID diferente) NÃO libera com ID configurado
+        dono = Membro(Cargo("nome qualquer", id=123456789012345678))
+        self.assertTrue(fig.tem_cargo_owner(dono, role_id=123456789012345678))
+
         homonimo = Membro(Cargo("owner", id=999))
-        self.assertFalse(fig.tem_cargo_owner(homonimo, role_id=1580314169297600613))
-        # sem ID configurado, o nome volta a valer
+        self.assertFalse(fig.tem_cargo_owner(homonimo, role_id=123456789012345678))
+
         self.assertTrue(fig.tem_cargo_owner(homonimo))
 
 
@@ -72,7 +71,7 @@ class MidiaTests(unittest.TestCase):
         self.assertFalse(fig.eh_midia_suportada(None, None))
 
     def test_nome_fallback_sem_caractere_proibido(self):
-        nome = fig.nome_arquivo_fallback("discord.gg/abc:def", ".PNG")
+        nome = fig.nome_arquivo_fallback("servidor/abc:def", ".PNG")
         self.assertNotIn("/", nome)
         self.assertNotIn(":", nome)
         self.assertTrue(nome.endswith(".png"))
@@ -114,7 +113,7 @@ class ConversaoTests(unittest.TestCase):
         self.assertLessEqual(self._duracao_total(saida), 1000)
 
     def test_gif_longo_e_cortado_na_duracao_maxima(self):
-        cores = [(i * 8, 255 - i * 8, 128, 255) for i in range(30)]  # 3 s
+        cores = [(i * 8, 255 - i * 8, 128, 255) for i in range(30)]
         gif = self._gif("longo.gif", cores)
         saida = fig.converter(gif, self.pasta / "saida", max_segundos=1,
                               max_bytes=10 * 1024 * 1024)

@@ -1,4 +1,3 @@
-"""SQLite storage for profiles and pair history."""
 from __future__ import annotations
 
 import os
@@ -12,8 +11,46 @@ import config
 PROFILE_FIELDS = {"nome", "idade", "idade_min", "idade_max", "genero", "procurando"}
 
 
+def _db_path() -> str:
+    return os.getenv("DB_PATH", getattr(config, "DB_PATH", "dados.db"))
+
+
+def _fernet():
+    from cryptography.fernet import Fernet
+    return Fernet(config.DB_CRYPTO_KEY.encode())
+
+
+def criptografar_bytes(dados: bytes) -> bytes:
+    return _fernet().encrypt(dados)
+
+
+def descriptografar_bytes(dados: bytes) -> bytes:
+    return _fernet().decrypt(dados)
+
+
+def caminho_enc(path=None) -> str:
+    p = str(path if path is not None else _db_path())
+    return p[:-3] + ".enc" if p.endswith(".db") else p + ".enc"
+
+
+def preparar_banco() -> None:
+    path = _db_path()
+    if path == ":memory:" or not getattr(config, "DB_CRYPTO_KEY", ""):
+        return
+    enc = Path(caminho_enc(path))
+    if not enc.exists():
+        return
+    try:
+        plain = descriptografar_bytes(enc.read_bytes())
+    except Exception:
+        return
+    destino = Path(path)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    destino.write_bytes(plain)
+
+
 def _connect() -> sqlite3.Connection:
-    path = os.getenv("DB_PATH", getattr(config, "DB_PATH", "dados.db"))
+    path = _db_path()
     if path != ":memory:":
         Path(path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=15)
@@ -22,6 +59,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def init_db() -> None:
+    preparar_banco()
     with _connect() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS profiles (
@@ -67,7 +105,7 @@ def init_db() -> None:
                 value TEXT
             )
         """)
-        # migrações leves (bancos antigos ganham as colunas novas)
+
         for stmt in (
             "ALTER TABLE fila ADD COLUMN guild_id TEXT",
             "ALTER TABLE match_sessions ADD COLUMN peer_id TEXT",
@@ -75,7 +113,7 @@ def init_db() -> None:
             try:
                 conn.execute(stmt)
             except sqlite3.OperationalError:
-                pass  # coluna já existe
+                pass
 
 
 def meta_set(key: str, value: str) -> None:
@@ -134,7 +172,6 @@ def record_match(user_a: int | str, user_b: int | str) -> None:
 
 
 def has_matched(user_a: int | str, user_b: int | str) -> bool:
-    """True se esse par já deu match alguma vez (match repetido é proibido)."""
     a, b = _pair(user_a, user_b)
     with _connect() as conn:
         row = conn.execute(
@@ -166,7 +203,6 @@ def fila_remove_user(user_id: int | str) -> None:
 
 
 def fila_load(tipo: str) -> dict[int, int | None]:
-    """Retorna {user_id: guild_id de origem (ou None)}."""
     with _connect() as conn:
         rows = conn.execute(
             "SELECT user_id, guild_id FROM fila WHERE tipo = ?", (tipo,)

@@ -1,6 +1,6 @@
 .env
 *.db
-!dados.db
+*.enc
 __pycache__/
 *.py[cod]
 .token
