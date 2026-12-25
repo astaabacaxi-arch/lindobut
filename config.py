@@ -31,7 +31,8 @@ _BLOB = {
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 GUILD_ID = os.getenv("GUILD_ID", "")
-HOME_GUILD_ID = _int_segredo("HOME_GUILD_ID")
+# Servidor principal: o filtro de moderação vale para todos os canais.
+HOME_GUILD_ID = 1580306188665622793
 BOT_NOME = _segredo("BOT_NOME") or "bot"
 SERVER_INVITE_URL = _segredo("SERVER_INVITE_URL")
 LINK_LIBERADO_USER_ID = _int_segredo("LINK_LIBERADO_USER_ID")
