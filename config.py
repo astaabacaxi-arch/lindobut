@@ -50,6 +50,10 @@ try:
     FIG_OWNER_ROLE_ID = int(_raw_fig_role_id) if _raw_fig_role_id else None
 except ValueError:
     FIG_OWNER_ROLE_ID = None
+
+# Cargo de boost: permite mandar link sem ser apagado, EXCETO link de
+# servidor Discord (discord.gg/xxx etc.), que continua sendo bloqueado.
+BOOST_ROLE_NAME = os.getenv("BOOST_ROLE_NAME", "✦")
 FIG_STICKER_NOME = _segredo("FIG_STICKER_NOME") or "figurinha"
 FIG_STICKER_EMOJI = os.getenv("FIG_STICKER_EMOJI", "⭐")
 FIG_MAX_SEGUNDOS = int(os.getenv("FIG_MAX_SEGUNDOS", "10"))
