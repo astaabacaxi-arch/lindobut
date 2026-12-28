@@ -56,12 +56,13 @@ except ValueError:
 BOOST_ROLE_NAME = os.getenv("BOOST_ROLE_NAME", "✦")
 # Painel de boost: canal privado, só acessível por quem tem o cargo de boost.
 BOOST_PANEL_CHANNEL_NAME = os.getenv("BOOST_PANEL_CHANNEL_NAME", "boost")
-BOOST_PANEL_TOPIC = os.getenv("BOOST_PANEL_TOPIC", "✦ Painel de Boost")
+BOOST_PANEL_TOPIC = os.getenv("BOOST_PANEL_TOPIC", "Painel de Boost")
 # Mensagem exibida pra quem tentar usar o painel sem impulsionar o servidor.
+# Sem emoji, como pedido.
 BOOST_PANEL_AVISO = os.getenv(
     "BOOST_PANEL_AVISO",
-    "⛔ Este painel é exclusivo para quem impulsionou o servidor.\n"
-    "Dê um **boost** no servidor para desbloquear todos os benefícios.",
+    "Este painel é exclusivo para quem impulsionou o servidor. "
+    "Dê um boost no servidor para desbloquear todos os benefícios.",
 )
 FIG_STICKER_NOME = _segredo("FIG_STICKER_NOME") or "figurinha"
 FIG_STICKER_EMOJI = os.getenv("FIG_STICKER_EMOJI", "⭐")
