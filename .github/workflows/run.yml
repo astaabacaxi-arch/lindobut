@@ -34,8 +34,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: instalar ffmpeg (conversão do .fig)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: instalar ffmpeg (conversão do .fig, opcional)
+        continue-on-error: true
+        timeout-minutes: 4
+        run: |
+          timeout 240 sudo apt-get update -qq && timeout 240 sudo apt-get install -y -qq ffmpeg \
+            || echo "ffmpeg indisponível: a conversão do .fig usa o Pillow"
 
       - name: rede de seguranca (so no schedule)
         if: github.event_name == 'schedule'
