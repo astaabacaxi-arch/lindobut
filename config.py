@@ -50,6 +50,20 @@ try:
     FIG_OWNER_ROLE_ID = int(_raw_fig_role_id) if _raw_fig_role_id else None
 except ValueError:
     FIG_OWNER_ROLE_ID = None
+
+# Cargo de boost: permite mandar link sem ser apagado, EXCETO link de
+# servidor Discord (discord.gg/xxx etc.), que continua sendo bloqueado.
+BOOST_ROLE_NAME = os.getenv("BOOST_ROLE_NAME", "✦")
+# Painel de boost: canal privado, só acessível por quem tem o cargo de boost.
+BOOST_PANEL_CHANNEL_NAME = os.getenv("BOOST_PANEL_CHANNEL_NAME", "boost")
+BOOST_PANEL_TOPIC = os.getenv("BOOST_PANEL_TOPIC", "Painel de Boost")
+# Mensagem exibida pra quem tentar usar o painel sem impulsionar o servidor.
+# Sem emoji, como pedido.
+BOOST_PANEL_AVISO = os.getenv(
+    "BOOST_PANEL_AVISO",
+    "Este painel é exclusivo para quem impulsionou o servidor. "
+    "Dê um boost no servidor para desbloquear todos os benefícios.",
+)
 FIG_STICKER_NOME = _segredo("FIG_STICKER_NOME") or "figurinha"
 FIG_STICKER_EMOJI = os.getenv("FIG_STICKER_EMOJI", "⭐")
 FIG_MAX_SEGUNDOS = int(os.getenv("FIG_MAX_SEGUNDOS", "10"))
